@@ -132,7 +132,7 @@ function M.get_next_masque_auto_proto(last_id)
     return pick_non_repeating(M.MASQUE_TIER1_PROTO_IDS, last_id)
 end
 
--- Zero-allocation shared 16B outbound MASQUE relay envelope writer
+-- Zero-allocation shared 16B (IPv4) / 28B (IPv6) outbound MASQUE relay envelope writers
 function M.pack_relay_env_v4(buf, off, camo_hdr, dst_ip_ptr, dst_port, proto_id)
     ffi.copy(buf + off, camo_hdr, 8)
     ffi.copy(buf + off + 8, dst_ip_ptr, 4)
@@ -140,6 +140,15 @@ function M.pack_relay_env_v4(buf, off, camo_hdr, dst_ip_ptr, dst_port, proto_id)
     buf[off + 13] = band(dst_port, 0xFF)
     buf[off + 14] = proto_id
     buf[off + 15] = M.ADDR_TYPE_IPV4
+end
+
+function M.pack_relay_env_v6(buf, off, camo_hdr, dst_ip_ptr, dst_port, proto_id)
+    ffi.copy(buf + off, camo_hdr, 8)
+    ffi.copy(buf + off + 8, dst_ip_ptr, 16)
+    buf[off + 24] = band(rshift(dst_port, 8), 0xFF)
+    buf[off + 25] = band(dst_port, 0xFF)
+    buf[off + 26] = proto_id
+    buf[off + 27] = M.ADDR_TYPE_IPV6
 end
 
 -- Helper to write big-endian u16 / u32 into uint8_t* buffer
@@ -482,12 +491,24 @@ function M.inspect_all_quic_packets(buf, offset, len, out_kinds, out_bytes)
     return count
 end
 
--- Cloudflare WARP IPv4 ranges (AS13335):
--- 162.159.192.0 - 162.159.203.255 & 188.114.96.0 - 188.114.99.255
+-- Cloudflare WARP IPv4 & IPv6 ranges (AS13335):
+-- IPv4: 162.159.192.0 - 162.159.203.255 & 188.114.96.0 - 188.114.99.255
+-- IPv6: 2606:4700:100::/46 (covers 2606:4700:100::/48 .. 2606:4700:103::/48)
 function M.is_cloudflare_ip_v4(b0, b1, b2)
     if b0 == 162 and b1 == 159 and b2 >= 192 and b2 <= 203 then return true end
     if b0 == 188 and b1 == 114 and b2 >= 96  and b2 <= 99  then return true end
     return false
+end
+
+function M.is_cloudflare_ip_v6(b)
+    return b[0] == 0x26 and b[1] == 0x06 and b[2] == 0x47 and b[3] == 0x00 and b[4] == 0x01 and b[5] <= 0x03
+end
+
+function M.bytes_equal(a, b, len)
+    for i = 0, len - 1 do
+        if a[i] ~= b[i] then return false end
+    end
+    return true
 end
 
 local CF_PORTS = {
@@ -570,7 +591,53 @@ function M.build_ipv4_udp_packet(out_buf, src_ip, dst_ip, src_port, dst_port, pa
     return total_len
 end
 
--- Parse IPv4 + endpoint string helpers
+function M.calc_udp_checksum_v6(buf, src_off, dst_off, udp_off, udp_len)
+    local sum = 0
+    for i = 0, 14, 2 do
+        sum = sum + bor(lshift(buf[src_off + i], 8), buf[src_off + i + 1])
+        sum = sum + bor(lshift(buf[dst_off + i], 8), buf[dst_off + i + 1])
+    end
+    sum = sum + 17 + udp_len
+
+    local i = 0
+    while i < udp_len do
+        if i ~= 6 then
+            local hi = buf[udp_off + i]
+            local lo = (i + 1 < udp_len) and buf[udp_off + i + 1] or 0
+            sum = sum + bor(lshift(hi, 8), lo)
+        end
+        i = i + 2
+    end
+    while rshift(sum, 16) ~= 0 do
+        sum = band(sum, 0xFFFF) + rshift(sum, 16)
+    end
+    local res = band(bnot(sum), 0xFFFF)
+    return res == 0 and 0xFFFF or res
+end
+
+-- Build raw IPv6/UDP packet (40B fixed IPv6 header + 8B UDP + payload) into `out_buf`, returns total_len
+function M.build_ipv6_udp_packet(out_buf, src_ip, dst_ip, src_port, dst_port, payload, payload_len)
+    local udp_len = 8 + payload_len
+    local total_len = 40 + udp_len
+    out_buf[0] = 0x60; out_buf[1] = 0x00; out_buf[2] = 0x00; out_buf[3] = 0x00
+    put_be16(out_buf, 4, udp_len)
+    out_buf[6] = 17 -- Next Header: UDP
+    out_buf[7] = 64 -- Hop Limit
+    ffi.copy(out_buf + 8, src_ip, 16)
+    ffi.copy(out_buf + 24, dst_ip, 16)
+
+    put_be16(out_buf, 40, src_port)
+    put_be16(out_buf, 42, dst_port)
+    put_be16(out_buf, 44, udp_len)
+    out_buf[46] = 0; out_buf[47] = 0
+    if payload_len > 0 then
+        ffi.copy(out_buf + 48, payload, payload_len)
+    end
+    put_be16(out_buf, 46, M.calc_udp_checksum_v6(out_buf, 8, 24, 40, udp_len))
+    return total_len
+end
+
+-- Parse IPv4 / IPv6 + endpoint string helpers
 function M.parse_ipv4_str(s, out_bytes)
     if type(s) ~= "string" then return false end
     s = s:match("^%s*(.-)%s*$")
@@ -584,10 +651,108 @@ function M.parse_ipv4_str(s, out_bytes)
     return true
 end
 
-function M.parse_endpoint_str(s, default_port)
-    if type(s) ~= "string" then return nil, nil end
+function M.parse_ipv6_str(s, out_bytes)
+    if type(s) ~= "string" then return false end
     s = s:match("^%s*(.-)%s*$")
-    if s == "" then return nil, nil end
+    if s == "" then return false end
+    if s:sub(1, 1) == "[" then
+        if s:sub(-1) ~= "]" then return false end
+        s = s:sub(2, -2)
+    elseif s:find("[%[%]]") then
+        return false
+    end
+    if not s:find(":", 1, true) then return false end
+
+    local dcolon_pos = s:find("::", 1, true)
+    if dcolon_pos and s:find("::", dcolon_pos + 2, true) then
+        return false
+    end
+
+    local function parse_side(part, is_tail)
+        local words = {}
+        if part == "" then return words end
+        if part:sub(1, 1) == ":" or part:sub(-1) == ":" then return nil end
+        local idx = 1
+        local plen = #part
+        while idx <= plen do
+            local next_c = part:find(":", idx, true)
+            local tok = next_c and part:sub(idx, next_c - 1) or part:sub(idx)
+            if tok == "" then return nil end
+            if not next_c and is_tail and tok:find(".", 1, true) then
+                local v4 = ffi.new("uint8_t[4]")
+                if not M.parse_ipv4_str(tok, v4) then return nil end
+                words[#words + 1] = bor(lshift(v4[0], 8), v4[1])
+                words[#words + 1] = bor(lshift(v4[2], 8), v4[3])
+            else
+                if #tok > 4 or not tok:match("^[0-9a-fA-F]+$") then return nil end
+                words[#words + 1] = tonumber(tok, 16)
+            end
+            if not next_c then break end
+            idx = next_c + 1
+        end
+        return words
+    end
+
+    local left_words, right_words
+    if dcolon_pos then
+        local left_str  = s:sub(1, dcolon_pos - 1)
+        local right_str = s:sub(dcolon_pos + 2)
+        left_words  = parse_side(left_str, right_str == "")
+        right_words = parse_side(right_str, true)
+        if not left_words or not right_words then return false end
+        if #left_words + #right_words >= 8 then return false end
+    else
+        left_words  = parse_side(s, true)
+        right_words = {}
+        if not left_words or #left_words ~= 8 then return false end
+    end
+
+    if out_bytes then
+        local total_zeros = 8 - (#left_words + #right_words)
+        local pos = 0
+        for i = 1, #left_words do
+            put_be16(out_bytes, pos, left_words[i]); pos = pos + 2
+        end
+        for _ = 1, total_zeros do
+            out_bytes[pos] = 0; out_bytes[pos + 1] = 0; pos = pos + 2
+        end
+        for i = 1, #right_words do
+            put_be16(out_bytes, pos, right_words[i]); pos = pos + 2
+        end
+    end
+    return true
+end
+
+function M.is_ipv6_str(s)
+    return M.parse_ipv6_str(s)
+end
+
+-- Returns (ip_str, port, is_v6) or (nil, nil, false)
+function M.parse_endpoint_str(s, default_port)
+    if type(s) ~= "string" then return nil, nil, false end
+    s = s:match("^%s*(.-)%s*$")
+    if s == "" then return nil, nil, false end
+
+    if s:sub(1, 1) == "[" then
+        local ip6, rest = s:match("^%[([^%]]+)%](.*)$")
+        if not ip6 or not M.parse_ipv6_str(ip6) then return nil, nil, false end
+        local port = default_port
+        if rest ~= "" then
+            local p_str = rest:match("^:(%d+)$")
+            if not p_str then return nil, nil, false end
+            port = tonumber(p_str)
+        end
+        if not port or port < 1 or port > 65535 then return nil, nil, false end
+        return ip6, port, true
+    end
+
+    local _, colon_cnt = s:gsub(":", "")
+    if colon_cnt >= 2 then
+        if not M.parse_ipv6_str(s) then return nil, nil, false end
+        if not default_port or default_port < 1 or default_port > 65535 then return nil, nil, false end
+        return s, default_port, true
+    end
+
     local ip, p_str = s:match("^([^:%s]+):(%d+)$")
     local port = default_port
     if ip then
@@ -595,13 +760,57 @@ function M.parse_endpoint_str(s, default_port)
     else
         ip = s
     end
-    if not M.parse_ipv4_str(ip) then return nil, nil end
-    if not port or port < 1 or port > 65535 then return nil, nil end
-    return ip, port
+    if not M.parse_ipv4_str(ip) then return nil, nil, false end
+    if not port or port < 1 or port > 65535 then return nil, nil, false end
+    return ip, port, false
 end
 
 function M.format_ipv4(b)
     return string.format("%d.%d.%d.%d", b[0], b[1], b[2], b[3])
+end
+
+function M.format_ipv6(b)
+    local words = {}
+    for i = 0, 7 do
+        words[i + 1] = bor(lshift(b[i * 2], 8), b[i * 2 + 1])
+    end
+    local best_s, best_l = 0, 0
+    local cur_s, cur_l = 0, 0
+    for i = 1, 8 do
+        if words[i] == 0 then
+            if cur_l == 0 then cur_s = i end
+            cur_l = cur_l + 1
+            if cur_l > best_l then best_s = cur_s; best_l = cur_l end
+        else
+            cur_l = 0
+        end
+    end
+    if best_l < 2 then best_s = 0; best_l = 0 end
+    local parts = {}
+    local i = 1
+    while i <= 8 do
+        if i == best_s then
+            parts[#parts + 1] = ""
+            if i == 1 then parts[#parts + 1] = "" end
+            i = i + best_l
+            if i > 8 then parts[#parts + 1] = "" end
+        else
+            parts[#parts + 1] = string.format("%x", words[i])
+            i = i + 1
+        end
+    end
+    return table.concat(parts, ":")
+end
+
+function M.format_ip(b, is_v6)
+    return is_v6 and M.format_ipv6(b) or M.format_ipv4(b)
+end
+
+function M.format_endpoint(ip_str, port, is_v6)
+    if is_v6 then
+        return string.format("[%s]:%d", ip_str, port)
+    end
+    return string.format("%s:%d", ip_str, port)
 end
 
 return M

@@ -183,16 +183,84 @@ local win_large_tot  = 0
 local win_jitter_sum = 0
 local win_jitter_cnt = 0
 local last_rx_pkt_ms = 0
+local degraded_streak = 0
 local last_features  = { rx_tx = 1.0, large_ratio = 1.0, jitter = 0.0, tx_kbps = 0.0, rx_kbps = 0.0 }
 
-function M.observe_tx_pkt(size)
+local function finalize_feature_window(now)
+    local dt_s = math.max(0.001, (now - win_start_ms) / 1000.0)
+    local rx_tx = win_tx_pkts > 0 and (win_rx_pkts / win_tx_pkts) or 1.0
+    local l_rat = win_large_tot > 0 and math.min(1.0, win_large_ok / win_large_tot) or 1.0
+    local jit   = win_jitter_cnt > 0 and (win_jitter_sum / win_jitter_cnt) or 0.0
+    local tx_k  = win_tx_bytes / 1024.0 / dt_s
+    local rx_k  = win_rx_bytes / 1024.0 / dt_s
+
+    if rx_k > (M.live.peak_rx_kbps or 0) then
+        M.live.peak_rx_kbps = rx_k
+    end
+
+    local z_drop = welford_zscore(w_rx_tx_ratio, rx_tx)
+    if z_drop < -2.2 and win_tx_pkts >= 5 then
+        pre_stall_streak = pre_stall_streak + 1
+        if pre_stall_streak == 2 then
+            M.record("pre_stall_warning", 0, 0, string.format("PRE_STALL_WARNING z_rxtx=%.2f", z_drop))
+        end
+    else
+        pre_stall_streak = 0
+    end
+
+    -- Distinguish idle connection (low TX, balanced RX/TX) from throttled/choked download path
+    local active_demand = (tx_k >= 15.0 or win_tx_pkts >= 15)
+    local choked = active_demand and (rx_k < 20.0) and (rx_tx < 0.45 or l_rat < 0.25)
+    if rx_k >= 45.0 or (not active_demand and rx_tx >= 0.5) then
+        degraded_streak = 0
+    elseif choked then
+        degraded_streak = degraded_streak + 1
+        if degraded_streak == 5 then
+            M.live.throttled_events = (M.live.throttled_events or 0) + 1
+            M.record("path_degraded", 0, 0, string.format("TX=%.1fKB/s RX=%.1fKB/s rx_tx=%.2f large=%.2f", tx_k, rx_k, rx_tx, l_rat))
+        end
+    end
+
+    welford_update(w_rx_tx_ratio, rx_tx)
+    welford_update(w_large_ratio, l_rat)
+    if win_jitter_cnt > 0 then welford_update(w_jitter_ms, jit) end
+
+    last_features.rx_tx       = rx_tx
+    last_features.large_ratio = l_rat
+    last_features.jitter      = jit
+    last_features.tx_kbps     = tx_k
+    last_features.rx_kbps     = rx_k
+
+    win_start_ms = now
+    win_tx_pkts = 0; win_rx_pkts = 0; win_tx_bytes = 0; win_rx_bytes = 0
+    win_large_ok = 0; win_large_tot = 0; win_jitter_sum = 0; win_jitter_cnt = 0
+end
+
+function M.reset_path_monitor()
+    win_start_ms = M.now_ms()
+    win_tx_pkts = 0; win_rx_pkts = 0; win_tx_bytes = 0; win_rx_bytes = 0
+    win_large_ok = 0; win_large_tot = 0; win_jitter_sum = 0; win_jitter_cnt = 0
+    last_rx_pkt_ms = 0
+    degraded_streak = 0
+    pre_stall_streak = 0
+end
+
+function M.is_path_throttled()
+    return degraded_streak >= 10, degraded_streak, last_features
+end
+
+function M.observe_tx_pkt(size, now_opt)
     win_tx_pkts  = win_tx_pkts + 1
     win_tx_bytes = win_tx_bytes + size
     if size >= 1000 then win_large_tot = win_large_tot + 1 end
+    local now = now_opt or M.now_ms()
+    if win_rx_pkts == 0 and (now - win_start_ms) >= 2000 and win_tx_pkts >= 10 then
+        finalize_feature_window(now)
+    end
 end
 
-function M.observe_rx_pkt(size)
-    local now = M.now_ms()
+function M.observe_rx_pkt(size, now_opt)
+    local now = now_opt or M.now_ms()
     win_rx_pkts  = win_rx_pkts + 1
     win_rx_bytes = win_rx_bytes + size
     if size >= 1000 then win_large_ok = win_large_ok + 1 end
@@ -206,34 +274,7 @@ function M.observe_rx_pkt(size)
     last_rx_pkt_ms = now
 
     if now - win_start_ms >= 1000 then
-        local dt_s = (now - win_start_ms) / 1000.0
-        local rx_tx = win_tx_pkts > 0 and (win_rx_pkts / win_tx_pkts) or 1.0
-        local l_rat = win_large_tot > 0 and math.min(1.0, win_large_ok / win_large_tot) or 1.0
-        local jit   = win_jitter_cnt > 0 and (win_jitter_sum / win_jitter_cnt) or 0.0
-
-        local z_drop = welford_zscore(w_rx_tx_ratio, rx_tx)
-        if z_drop < -2.2 and win_tx_pkts >= 5 then
-            pre_stall_streak = pre_stall_streak + 1
-            if pre_stall_streak == 2 then
-                M.record("pre_stall_warning", 0, 0, string.format("PRE_STALL_WARNING z_rxtx=%.2f", z_drop))
-            end
-        else
-            pre_stall_streak = 0
-        end
-
-        welford_update(w_rx_tx_ratio, rx_tx)
-        welford_update(w_large_ratio, l_rat)
-        if win_jitter_cnt > 0 then welford_update(w_jitter_ms, jit) end
-
-        last_features.rx_tx       = rx_tx
-        last_features.large_ratio = l_rat
-        last_features.jitter      = jit
-        last_features.tx_kbps     = win_tx_bytes / 1024.0 / dt_s
-        last_features.rx_kbps     = win_rx_bytes / 1024.0 / dt_s
-
-        win_start_ms = now
-        win_tx_pkts = 0; win_rx_pkts = 0; win_tx_bytes = 0; win_rx_bytes = 0
-        win_large_ok = 0; win_large_tot = 0; win_jitter_sum = 0; win_jitter_cnt = 0
+        finalize_feature_window(now)
     end
 end
 
@@ -309,11 +350,11 @@ end
 local ring_head = 0
 local ring_total = 0
 
-function M.ring_push(dir, port, size, qkind, state)
+function M.ring_push(dir, port, size, qkind, state, now_opt)
     ring_head = (ring_head % RING_CAP) + 1
     ring_total = ring_total + 1
     local slot = ring[ring_head]
-    slot.t_ms  = M.now_ms() - start_ms
+    slot.t_ms  = (now_opt or M.now_ms()) - start_ms
     slot.dir   = dir
     slot.port  = port
     slot.size  = size
@@ -429,12 +470,14 @@ local anomalies = {}
 local total_bandit_pulls = 0.0
 
 M.live = {
-    direct_tx_pkts  = 0,
-    direct_rx_pkts  = 0,
-    direct_tx_bytes = 0,
-    direct_rx_bytes = 0,
-    stall_count     = 0,
-    active_endpoint = "",
+    direct_tx_pkts   = 0,
+    direct_rx_pkts   = 0,
+    direct_tx_bytes  = 0,
+    direct_rx_bytes  = 0,
+    stall_count      = 0,
+    throttled_events = 0,
+    peak_rx_kbps     = 0.0,
+    active_endpoint  = "",
 }
 
 M.session_meta = {
@@ -443,7 +486,7 @@ M.session_meta = {
     target_endpoint = "",
     warp_auto_setup = false,
     warp_mode       = "manual",
-    migration_rule  = "BiDi-1RTT (4rx+10tx >=1.2s) / 3.5s Cap",
+    migration_rule  = "BiDi-1RTT (30rx+45tx >=6.5s) / 8.5s Cap",
 }
 
 local log_file = nil
@@ -481,9 +524,11 @@ end
 local function ensure_proto(pid)
     if not proto_stats[pid] then
         proto_stats[pid] = {
-            attempts = 0, migrated = 0, primary_trig = 0, backup_trig = 0,
-            drops = 0, stalls = 0, sum_ms = 0, inbound_pkts = 0,
-            pulls = 0.0, reward_sum = 0.0,
+            -- Historical persisted totals (used by UCB1 bandit & brain_state.json)
+            migrated = 0, stalls = 0, sum_ms = 0, pulls = 0.0, reward_sum = 0.0,
+            -- Current-session counters (used by live AI summary & anomaly audit)
+            attempts = 0, sess_migrated = 0, primary_trig = 0, backup_trig = 0,
+            drops = 0, sess_stalls = 0, sess_sum_ms = 0, inbound_pkts = 0,
         }
     end
     return proto_stats[pid]
@@ -505,7 +550,6 @@ function M.load_mask_memory()
         s.stalls     = tonumber(st_s) or 0
         s.pulls      = tonumber(pul_s) or 0.0
         s.reward_sum = tonumber(rew_s) or 0.0
-        s.attempts   = s.migrated
         total_bandit_pulls = total_bandit_pulls + s.pulls
     end
 end
@@ -753,17 +797,27 @@ end
 function M.stat_migrated(proto_id, elapsed_ms, is_primary)
     local s = ensure_proto(proto_id)
     s.migrated = s.migrated + 1
+    s.sess_migrated = s.sess_migrated + 1
     if is_primary then s.primary_trig = s.primary_trig + 1 else s.backup_trig = s.backup_trig + 1 end
     if elapsed_ms then
         s.sum_ms = s.sum_ms + elapsed_ms
+        s.sess_sum_ms = s.sess_sum_ms + elapsed_ms
         local z_mig = welford_zscore(w_mig_ms, elapsed_ms)
         welford_update(w_mig_ms, elapsed_ms)
         if z_mig > 2.5 then
             M.record("zscore_latency", 0, proto_id, string.format("LATENCY_DRIFT z=%.2f (%.1fms vs mean %.1fms)", z_mig, elapsed_ms, w_mig_ms.mean))
         end
-        local speed_r = math.max(0.1, math.min(1.0, 1.0 - (elapsed_ms / 5000.0)))
+        -- Calibrated for BiDi 1-RTT settle window (>=6500ms)
+        local settle_over = math.max(0.0, elapsed_ms - 6500.0)
+        local speed_r = math.max(0.25, math.min(1.0, 1.0 - (settle_over / 6000.0)))
         M.bandit_reward(proto_id, speed_r * (is_primary and 1.0 or 0.7))
     end
+end
+
+function M.bandit_sustain_reward(proto_id, rx_kbps)
+    if not proto_id or proto_id <= 0 then return end
+    local r = math.max(0.75, math.min(1.0, 0.75 + (rx_kbps / 1000.0) * 0.25))
+    M.bandit_reward(proto_id, r)
 end
 
 function M.stat_drop(proto_id)
@@ -773,7 +827,9 @@ end
 function M.stat_stall(proto_id)
     M.live.stall_count = M.live.stall_count + 1
     if proto_id and proto_id > 0 then
-        ensure_proto(proto_id).stalls = ensure_proto(proto_id).stalls + 1
+        local s = ensure_proto(proto_id)
+        s.stalls = s.stalls + 1
+        s.sess_stalls = s.sess_stalls + 1
         M.bandit_reward(proto_id, 0.0)
     end
 end
@@ -832,44 +888,52 @@ function M.analyze_anomalies()
     local best_id, best_score = nil, -1
 
     for pid, s in pairs(proto_stats) do
-        total_mig   = total_mig + s.migrated
+        total_mig   = total_mig + s.sess_migrated
         total_prim  = total_prim + s.primary_trig
         total_back  = total_back + s.backup_trig
         total_drops = total_drops + s.drops
-        sum_ms      = sum_ms + s.sum_ms
+        sum_ms      = sum_ms + s.sess_sum_ms
 
         local avg_r = s.pulls > 0 and (s.reward_sum / s.pulls) or 0
-        if s.migrated > 0 and avg_r > best_score then
+        if (s.sess_migrated > 0 or s.pulls >= 1.5) and avg_r > best_score then
             best_score = avg_r
             best_id = pid
         end
 
         local pkey = C.get_protocol_by_id(pid).key
-        if s.attempts > 0 and s.inbound_pkts == 0 and s.migrated == 0 then
+        if s.attempts > 0 and s.inbound_pkts == 0 and s.sess_migrated == 0 then
             anomalies[#anomalies + 1] = string.format("[DPI_ALERT] Proto %d (%s) had 0 server responses.", pid, pkey)
         end
         if s.backup_trig > 0 then
             anomalies[#anomalies + 1] = string.format("[BOTTLENECK] Proto %d (%s) used Backup 20-Pkt trigger %dx.", pid, pkey, s.backup_trig)
         end
-        if s.stalls > 0 then
+        if s.sess_stalls > 0 then
             local cause, domain, pat = M.attribute_and_discover()
             local extra = pat and (" | " .. pat) or ""
-            anomalies[#anomalies + 1] = string.format("[%s] Proto %d (%s) stalled %dx (%s%s).", domain, pid, pkey, s.stalls, cause, extra)
+            anomalies[#anomalies + 1] = string.format("[%s] Proto %d (%s) stalled %dx (%s%s).", domain, pid, pkey, s.sess_stalls, cause, extra)
         end
     end
 
     if regime_changes > 0 then
         anomalies[#anomalies + 1] = string.format("[REGIME_CHANGE] Detected %d multi-path degradation burst(s) in <30s.", regime_changes)
     end
+    if degraded_streak >= 5 or (M.live.throttled_events or 0) > 0 then
+        anomalies[#anomalies + 1] = string.format("[PATH_THROTTLED] Choked RX=%.1f KB/s under TX=%.1f KB/s (large=%.2f, streak=%ds).",
+            last_features.rx_kbps, last_features.tx_kbps, last_features.large_ratio, degraded_streak)
+    end
 
     local overall_avg = total_mig > 0 and (sum_ms / total_mig) or 0
     local health_score = 100
     if total_mig > 0 then
         local prim_rate = total_prim / total_mig
-        local stall_pen = math.min(25, M.live.stall_count * 8)
-        local lat_pts   = math.max(0, 25 - (overall_avg / 150))
+        local stall_pen = math.min(30, M.live.stall_count * 8)
+        local thr_pen   = (degraded_streak >= 5) and math.min(25, degraded_streak * 2) or 0
+        local settle_over = math.max(0.0, overall_avg - 6500.0)
+        local lat_pts   = math.max(0, 25 - (settle_over / 200.0))
         local rx_bonus  = (M.live.direct_rx_pkts >= 50) and math.min(25, math.floor(M.live.direct_rx_pkts / 40)) or 0
-        health_score = math.max(0, math.min(100, math.floor(50 + prim_rate * 25 + lat_pts - stall_pen + rx_bonus)))
+        health_score = math.max(0, math.min(100, math.floor(50 + prim_rate * 25 + lat_pts - stall_pen - thr_pen + rx_bonus)))
+    elseif M.live.stall_count > 0 or total_drops > 0 then
+        health_score = math.max(0, 50 - M.live.stall_count * 10 - math.min(20, total_drops))
     end
 
     return {
@@ -894,9 +958,9 @@ function M.print_diagnostic_summary()
             M.PHASE_NAMES[current_phase] or "?", mig_to_rearm_loops),
         string.format("  Triggers         : Primary=%d | Backup=%d | Stalls=%d | Drops=%d",
             a.primary_triggers, a.backup_triggers, M.live.stall_count, a.total_drops),
-        string.format("  Direct 1-RTT     : TX=%d pkts (%.1f KB) | RX=%d pkts (%.1f KB)",
+        string.format("  Direct 1-RTT     : TX=%d pkts (%.1f KB) | RX=%d pkts (%.1f KB) | Peak=%.1f KB/s",
             M.live.direct_tx_pkts, M.live.direct_tx_bytes / 1024,
-            M.live.direct_rx_pkts, M.live.direct_rx_bytes / 1024),
+            M.live.direct_rx_pkts, M.live.direct_rx_bytes / 1024, M.live.peak_rx_kbps or 0),
         string.format("  Welford Baseline : RX/TX=%.2f | LargePkt=%.2f | Jitter=%.1fms | DynStall=%.0fms",
             w_rx_tx_ratio.mean, w_large_ratio.mean, w_jitter_ms.mean, M.get_dynamic_stall_ms()),
         string.format("  LuaJIT Engine    : Mem=%.1f KB | Traces=%d Compiled / %d Aborted",
@@ -997,8 +1061,8 @@ function M.flush_json(filepath, skip_brain_save)
         audit.health_score, audit.recommended_mask, json_escape(M.live.active_endpoint)))
     f:write(string.format('    "avg_migration_ms": %.2f, "primary_triggers": %d, "backup_triggers": %d, "stall_count": %d,\n',
         audit.avg_migration_ms, audit.primary_triggers, audit.backup_triggers, M.live.stall_count))
-    f:write(string.format('    "direct_tx_pkts": %d, "direct_rx_pkts": %d, "direct_tx_bytes": %d, "direct_rx_bytes": %d,\n',
-        M.live.direct_tx_pkts, M.live.direct_rx_pkts, M.live.direct_tx_bytes, M.live.direct_rx_bytes))
+    f:write(string.format('    "direct_tx_pkts": %d, "direct_rx_pkts": %d, "direct_tx_bytes": %d, "direct_rx_bytes": %d, "peak_rx_kbps": %.2f, "throttled_events": %d,\n',
+        M.live.direct_tx_pkts, M.live.direct_rx_pkts, M.live.direct_tx_bytes, M.live.direct_rx_bytes, M.live.peak_rx_kbps or 0, M.live.throttled_events or 0))
     f:write('    "anomalies": [')
     for i = 1, #audit.anomalies do
         f:write(string.format('"%s"%s', json_escape(audit.anomalies[i]), i < #audit.anomalies and ", " or ""))

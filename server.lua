@@ -76,7 +76,7 @@ local EPOLL_CTL_ADD = 1
 local EPOLL_CTL_DEL = 2
 
 local SESSION_TIMEOUT_SECS = C.RELAY_SESSION_TTL_S
-local MAX_SESSIONS = 4096
+local MAX_SESSIONS = 450
 
 local function htons(v)
     return bor(lshift(band(v, 0xFF), 8), band(rshift(v, 8), 0xFF))
@@ -89,7 +89,7 @@ local function create_udp_socket(is_v6, port)
 
     local one = ffi.new("int[1]", 1)
     ffi.C.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, one, 4)
-    local buf_sz = ffi.new("int[1]", 4194304)
+    local buf_sz = ffi.new("int[1]", port > 0 and 4194304 or 524288)
     ffi.C.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, buf_sz, 4)
     ffi.C.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, buf_sz, 4)
     if is_v6 then
@@ -168,10 +168,46 @@ local function main()
     local pkt_count = 0
     local last_gc = os.time()
 
+    local function close_session(k, s)
+        ffi.C.epoll_ctl(epfd, EPOLL_CTL_DEL, s.up_v4, nil)
+        ffi.C.close(s.up_v4)
+        fd_to_sess[s.up_v4] = nil
+        if s.up_v6 >= 0 then
+            ffi.C.epoll_ctl(epfd, EPOLL_CTL_DEL, s.up_v6, nil)
+            ffi.C.close(s.up_v6)
+            fd_to_sess[s.up_v6] = nil
+        end
+        sessions[k] = nil
+        session_count = session_count - 1
+    end
+
+    local function evict_oldest_session()
+        local old_k, old_s, old_ts = nil, nil, math.huge
+        for k, s in pairs(sessions) do
+            if s.last_seen < old_ts then
+                old_ts = s.last_seen
+                old_k = k
+                old_s = s
+            end
+        end
+        if old_k then
+            close_session(old_k, old_s)
+            return true
+        end
+        return false
+    end
+
     local function register_session(client_key, addr_ptr, addr_sz, is_v6, proto_id)
-        if session_count >= MAX_SESSIONS then return nil end
+        if session_count >= MAX_SESSIONS then
+            evict_oldest_session()
+        end
         local up_v4 = create_udp_socket(false, 0)
-        if up_v4 < 0 then return nil end
+        if up_v4 < 0 then
+            if evict_oldest_session() then
+                up_v4 = create_udp_socket(false, 0)
+            end
+            if up_v4 < 0 then return nil end
+        end
 
         local client_addr_copy = ffi.new("uint8_t[?]", addr_sz)
         ffi.copy(client_addr_copy, addr_ptr, addr_sz)
@@ -198,6 +234,9 @@ local function main()
     local function ensure_up_v6(sess)
         if sess.up_v6 >= 0 then return true end
         local fd6 = create_udp_socket(true, 0)
+        if fd6 < 0 and evict_oldest_session() then
+            fd6 = create_udp_socket(true, 0)
+        end
         if fd6 < 0 then return false end
         sess.up_v6 = fd6
         fd_to_sess[fd6] = sess
@@ -209,18 +248,16 @@ local function main()
     local function purge_expired(now)
         for k, s in pairs(sessions) do
             if now - s.last_seen >= SESSION_TIMEOUT_SECS then
-                ffi.C.epoll_ctl(epfd, EPOLL_CTL_DEL, s.up_v4, nil)
-                ffi.C.close(s.up_v4)
-                fd_to_sess[s.up_v4] = nil
-                if s.up_v6 >= 0 then
-                    ffi.C.epoll_ctl(epfd, EPOLL_CTL_DEL, s.up_v6, nil)
-                    ffi.C.close(s.up_v6)
-                    fd_to_sess[s.up_v6] = nil
-                end
-                sessions[k] = nil
-                session_count = session_count - 1
+                close_session(k, s)
             end
         end
+    end
+
+    local function is_nonzero_bytes(buf, off, len)
+        for j = 0, len - 1 do
+            if buf[off + j] ~= 0 then return true end
+        end
+        return false
     end
 
     while true do
@@ -231,22 +268,40 @@ local function main()
             local fd = events[i].data.fd
             if fd == listen_v4 or fd == listen_v6 then
                 while true do
+                    ffi.fill(src_storage, ffi.sizeof("struct sockaddr_in6"), 0)
                     src_len[0] = ffi.sizeof("struct sockaddr_in6")
                     local n = tonumber(ffi.C.recvfrom(fd, rx_buf, 65535, 0, ffi.cast("struct sockaddr*", src_storage), src_len))
                     if n <= 0 then break end
 
                     if n >= C.OUTBOUND_PREPEND_LEN_V4 then
-                        local is_t6 = (n >= C.OUTBOUND_PREPEND_LEN_V6 and rx_buf[27] == C.ADDR_TYPE_IPV6)
+                        local p4, p6 = C.get_be16(rx_buf, 12), C.get_be16(rx_buf, 24)
+                        local v4_ok = (n > C.OUTBOUND_PREPEND_LEN_V4 and rx_buf[15] == C.ADDR_TYPE_IPV4
+                            and rx_buf[14] >= 1 and rx_buf[14] <= #C.PROTOCOLS and p4 ~= 0)
+                        local v6_ok = (n > C.OUTBOUND_PREPEND_LEN_V6 and rx_buf[27] == C.ADDR_TYPE_IPV6
+                            and rx_buf[26] >= 1 and rx_buf[26] <= #C.PROTOCOLS and p6 ~= 0)
+                        local is_t6 = false
+                        if v6_ok and not v4_ok then
+                            is_t6 = true
+                        elseif v6_ok and v4_ok then
+                            local v4_cf = C.is_cloudflare_ip_v4(rx_buf[8], rx_buf[9], rx_buf[10]) and C.is_cloudflare_port(p4)
+                            local v6_cf = C.is_cloudflare_ip_v6(rx_buf + 8) or C.is_cloudflare_port(p6)
+                            is_t6 = (not v4_cf) and v6_cf
+                        end
+
                         local env_len = is_t6 and C.OUTBOUND_PREPEND_LEN_V6 or C.OUTBOUND_PREPEND_LEN_V4
                         if n > env_len then
                             local proto_id = is_t6 and rx_buf[26] or rx_buf[14]
-                            local t_port = is_t6 and C.get_be16(rx_buf, 24) or C.get_be16(rx_buf, 12)
-                            local valid_target = (t_port ~= 0)
-                            if valid_target and not is_t6 then
-                                valid_target = not (rx_buf[8]==0 and rx_buf[9]==0 and rx_buf[10]==0 and rx_buf[11]==0)
+                            local t_port = is_t6 and p6 or p4
+                            local valid_target = (t_port ~= 0) and (proto_id >= 1 and proto_id <= #C.PROTOCOLS)
+                            if valid_target then
+                                valid_target = is_t6 and is_nonzero_bytes(rx_buf, 8, 16) or is_nonzero_bytes(rx_buf, 8, 4)
                             end
 
                             if valid_target then
+                                if fd == listen_v6 then
+                                    src_storage.sin6_flowinfo = 0
+                                    src_storage.sin6_scope_id = 0
+                                end
                                 local ckey = ffi.string(src_storage, src_len[0])
                                 local sess = sessions[ckey]
                                 if not sess then
@@ -269,7 +324,9 @@ local function main()
                                     pkt_count = pkt_count + 1
                                     if pkt_count <= 5 or pkt_count % 250 == 0 then
                                         local pinfo = C.get_protocol_by_id(proto_id)
-                                        print(string.format("[RELAY] Out #%d | Active=%d | Proto [%d:%s] -> %dB", pkt_count, session_count, pinfo.id, pinfo.key, pay_len))
+                                        print(string.format("[RELAY] Out #%d | Active=%d | Proto [%d:%s] (%s->%s) -> %dB",
+                                            pkt_count, session_count, pinfo.id, pinfo.key,
+                                            (fd == listen_v6) and "v6" or "v4", is_t6 and "v6" or "v4", pay_len))
                                         io.flush()
                                     end
                                 end

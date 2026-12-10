@@ -77,8 +77,8 @@ assert(env_buf[8] == 162 and env_buf[11] == 2 and C.get_be16(env_buf, 12) == 809
 assert(T.E2E_SYSTEM_MODEL.server_contract.session_ttl_s == C.RELAY_SESSION_TTL_S, "E2E contract TTL sync failed")
 local ep_ip, ep_port = C.parse_endpoint_str("162.159.198.2:8095", 8095)
 assert(ep_ip == "162.159.198.2" and ep_port == 8095, "parse_endpoint_str failed")
-local ep_ip2, ep_port2 = C.parse_endpoint_str("167.17.67.90", 4678)
-assert(ep_ip2 == "167.17.67.90" and ep_port2 == 4678, "parse_endpoint_str default port failed")
+local ep_ip2, ep_port2 = C.parse_endpoint_str("203.0.113.10", 4678)
+assert(ep_ip2 == "203.0.113.10" and ep_port2 == 4678, "parse_endpoint_str default port failed")
 assert(C.format_protocol_label(7):find("esp", 1, true) ~= nil, "format_protocol_label failed")
 print("[PASS] Cloudflare WARP IPv4 Ranges, Ports & Endpoint Parser")
 
@@ -90,6 +90,47 @@ local tlen = C.build_ipv4_udp_packet(pkt, src_ip, dst_ip, 50000, 8095, lbuf, 48)
 assert(tlen == 20 + 8 + 48, "Packet length mismatch")
 assert(C.calc_ipv4_checksum(pkt, 20) == C.get_be16(pkt, 10), "IPv4 checksum mismatch")
 print("[PASS] IPv4/UDP Checksum & Packet Builder")
+
+-- 6b. Verify IPv6 Parser, Formatter, Cloudflare IPv6 Ranges, 28B Envelope & IPv6/UDP Builder
+local v6a = ffi.new("uint8_t[16]")
+assert(C.parse_ipv6_str("2001:db8:1103:7116:6:0:5:2", v6a) == true, "Full IPv6 parse failed")
+assert(v6a[0] == 0x20 and v6a[1] == 0x01 and v6a[14] == 0x00 and v6a[15] == 0x02, "IPv6 bytes mismatch")
+assert(C.format_ipv6(v6a) == "2001:db8:1103:7116:6:0:5:2", "format_ipv6 full failed")
+
+local v6b = ffi.new("uint8_t[16]")
+assert(C.parse_ipv6_str("[2606:4700:102::1]", v6b) == true, "Compressed bracketed IPv6 failed")
+assert(C.format_ipv6(v6b) == "2606:4700:102::1", "format_ipv6 compressed failed")
+assert(C.is_cloudflare_ip_v6(v6b) == true, "Cloudflare IPv6 range check failed")
+assert(C.is_cloudflare_ip_v6(v6a) == false, "Non-Cloudflare IPv6 false positive")
+
+local v6c = ffi.new("uint8_t[16]")
+assert(C.parse_ipv6_str("::ffff:162.159.198.2", v6c) == true, "IPv4-mapped IPv6 failed")
+assert(v6c[10] == 0xff and v6c[11] == 0xff and v6c[12] == 162 and v6c[15] == 2, "IPv4-mapped bytes mismatch")
+
+assert(C.parse_ipv6_str("2001::1::2") == false, "Double :: must fail")
+assert(C.parse_ipv6_str("2001:db8:1:2:3:4:5:6:7") == false, "9 groups must fail")
+assert(C.parse_ipv6_str("2001:gggg::1") == false, "Non-hex must fail")
+assert(C.parse_ipv6_str("192.168.1.1") == false, "IPv4 must fail parse_ipv6_str")
+
+local r6_ip, r6_port, r6_is6 = C.parse_endpoint_str("[2001:db8:1103:7116:6:0:5:2]:5690", 2632)
+assert(r6_ip == "2001:db8:1103:7116:6:0:5:2" and r6_port == 5690 and r6_is6 == true, "IPv6 endpoint parse failed")
+assert(C.format_endpoint(r6_ip, r6_port, r6_is6) == "[2001:db8:1103:7116:6:0:5:2]:5690", "format_endpoint v6 failed")
+local r6_bare, r6_bport, r6_bis6 = C.parse_endpoint_str("2001:db8:2b::1:a29f:c682", 443)
+assert(r6_bare == "2001:db8:2b::1:a29f:c682" and r6_bport == 443 and r6_bis6 == true, "Bare IPv6 endpoint failed")
+local r4_ip, r4_port, r4_is6 = C.parse_endpoint_str("198.51.100.42:5690", 2632)
+assert(r4_ip == "198.51.100.42" and r4_port == 5690 and r4_is6 == false, "IPv4 endpoint is_v6 flag failed")
+
+local env6_buf = ffi.new("uint8_t[28]")
+C.build_outbound_camo(7, 1, hdr, 0)
+C.pack_relay_env_v6(env6_buf, 0, hdr, v6b, 443, 7)
+assert(env6_buf[8] == 0x26 and env6_buf[23] == 0x01 and C.get_be16(env6_buf, 24) == 443 and env6_buf[26] == 7 and env6_buf[27] == C.ADDR_TYPE_IPV6, "pack_relay_env_v6 failed")
+
+local pkt6 = ffi.new("uint8_t[256]")
+local tlen6 = C.build_ipv6_udp_packet(pkt6, v6a, v6b, 50000, 443, lbuf, 48)
+assert(tlen6 == 40 + 8 + 48, "IPv6 packet length mismatch")
+assert(pkt6[0] == 0x60 and C.get_be16(pkt6, 4) == 8 + 48 and pkt6[6] == 17, "IPv6 header fields mismatch")
+assert(C.calc_udp_checksum_v6(pkt6, 8, 24, 40, 8 + 48) == C.get_be16(pkt6, 46), "IPv6 UDP checksum mismatch")
+print("[PASS] IPv6 Parser, Formatter, CF Ranges, 28B Envelope & IPv6/UDP Builder")
 
 -- 7. Verify Telemetry, Welford Online Baseline & UCB1 Bandit
 local w = T.welford_new()
@@ -124,8 +165,36 @@ os.remove("evolved_policy.lua")
 print("[PASS] Digital Twin, Sandbox Security & Auto-Rollback")
 
 T.stat_attempt(7)
-T.record("migration_triggered", 50000, 7, "Test OK", 42.5)
-T.stat_migrated(7, 42.5, true)
+T.record("migration_triggered", 50000, 7, "Test OK", 7500.0)
+T.stat_migrated(7, 7500.0, true)
+T.bandit_sustain_reward(7, 500.0)
+local audit_ok = T.analyze_anomalies()
+assert(audit_ok.health_score >= 90, "BiDi 7.5s healthy migration should score >= 90, got " .. audit_ok.health_score)
+assert(#audit_ok.anomalies == 0, "Healthy session should have 0 anomalies")
+
+-- Verify Idle vs Throttled Path Quality Detector
+T.reset_path_monitor()
+local sim_t = T.now_ms()
+for sec = 1, 11 do
+    local base_t = sim_t + sec * 1100
+    -- Idle: tiny TX (2 pkts x 60B) + tiny RX (2 pkts x 60B) -> must NOT trigger throttling
+    T.observe_tx_pkt(60, base_t); T.observe_tx_pkt(60, base_t + 50)
+    T.observe_rx_pkt(60, base_t + 100); T.observe_rx_pkt(60, base_t + 1150)
+end
+assert(T.is_path_throttled() == false, "Idle traffic must not trigger path throttling")
+
+T.reset_path_monitor()
+sim_t = T.now_ms()
+for sec = 1, 11 do
+    local base_t = sim_t + sec * 1100
+    -- Choked path: 20x 1350B TX (~27 KB/s) with only 2x 50B RX (~0.1 KB/s)
+    for k = 1, 20 do T.observe_tx_pkt(1350, base_t + k * 10) end
+    T.observe_rx_pkt(50, base_t + 500)
+    T.observe_rx_pkt(50, base_t + 1150)
+end
+local is_thr, thr_streak = T.is_path_throttled()
+assert(is_thr == true and thr_streak >= 10, "Choked download path must trigger throttling detector")
+T.reset_path_monitor()
 T.init_session_log("test_session.log")
 T.session_meta.engine_mode = "masque"
 T.session_meta.warp_auto_setup = true
