@@ -418,6 +418,41 @@ function M.report_grace_outcome(ep, engine_mode, ok_rx)
     return g
 end
 
+-- AI-Adaptive Fake/Lead-In Packet Count (3..5 packets per protocol/engine)
+local leadin_stats = {} -- key: "engine|proto_id" -> { [3]={p,w}, [4]={p,w}, [5]={p,w} }
+
+local function ensure_leadin(em, pid)
+    local k = (em or "masque") .. "|" .. tostring(pid or 7)
+    if not leadin_stats[k] then
+        leadin_stats[k] = { [3] = { p = 0, w = 0 }, [4] = { p = 0, w = 0 }, [5] = { p = 0, w = 0 } }
+    end
+    return leadin_stats[k], k
+end
+
+function M.get_adaptive_leadin_count(proto_id, engine_mode)
+    local st = ensure_leadin(engine_mode, proto_id)
+    local total_p = st[3].p + st[4].p + st[5].p
+    for _, c in ipairs({ 3, 4, 5 }) do
+        if st[c].p < 1 then return c end
+    end
+    local best_c, best_u = 3, -1
+    local ln_t = math.log(math.max(1, total_p))
+    for _, c in ipairs({ 3, 4, 5 }) do
+        local avg = st[c].w / st[c].p
+        local u = avg + math.sqrt(0.8 * ln_t / st[c].p)
+        if u > best_u then best_u = u; best_c = c end
+    end
+    return best_c
+end
+
+function M.report_leadin_outcome(proto_id, engine_mode, count, ok_rx)
+    local c = math.max(3, math.min(5, tonumber(count) or 3))
+    local st = ensure_leadin(engine_mode, proto_id)
+    st[c].p = st[c].p * 0.90 + 1.0
+    st[c].w = st[c].w * 0.90 + (ok_rx and 1.0 or 0.0)
+    return M.get_adaptive_leadin_count(proto_id, engine_mode)
+end
+
 function M.ep_mark_migrated(ep)
     if ep and ep ~= "" then ensure_ep(ep).migrations = ensure_ep(ep).migrations + 1 end
 end
@@ -608,6 +643,15 @@ function M.load_mask_memory()
             adaptive_grace[gkey] = ms
         end
     end
+    for lkey, cnt_s, ps, ws in content:gmatch('"leadin_([^"|]+|[^"|]+)|([345])"%s*:%s*{[^}]*"p"%s*:%s*([%d%.]+)[^}]*"w"%s*:%s*([%d%.]+)') do
+        local em, pid_s = lkey:match("^([^|]+)|(%d+)$")
+        if em and pid_s then
+            local st = ensure_leadin(em, tonumber(pid_s))
+            local c = tonumber(cnt_s)
+            st[c].p = tonumber(ps) or 0
+            st[c].w = tonumber(ws) or 0
+        end
+    end
 end
 
 function M.save_mask_memory()
@@ -627,6 +671,15 @@ function M.save_mask_memory()
         if not first then f:write(",\n") end
         first = false
         f:write(string.format('  "grace_%s": %d', json_escape(gkey), math.floor(gms)))
+    end
+    for lkey, st in pairs(leadin_stats) do
+        for _, c in ipairs({ 3, 4, 5 }) do
+            if st[c].p > 0 then
+                if not first then f:write(",\n") end
+                first = false
+                f:write(string.format('  "leadin_%s|%d": {"p": %.3f, "w": %.3f}', json_escape(lkey), c, st[c].p, st[c].w))
+            end
+        end
     end
     f:write("\n}\n")
     f:close()

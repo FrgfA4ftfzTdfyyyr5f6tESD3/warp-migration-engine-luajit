@@ -744,17 +744,25 @@ local function run_engine(cfg)
         end
     end
 
+    local last_leadin_proto = nil
+    local last_leadin_cnt   = nil
+
     local function send_direct_lead_in(sess, src_port, base_addr)
         local dst_port = sess.target_port
         local lead_proto = (sess.proto_id == 0) and active_proto_id or sess.proto_id
         local pinfo = C.get_protocol_by_id(lead_proto)
         local dst_ep = C.format_endpoint(C.format_ip(sess.target_ip, sess.is_v6), dst_port, sess.is_v6)
-        log_msg("%s [LEAD-IN] Client :%d -> 3x Fake/Lead-In (48B/96B/144B) [%d:%s] -> Direct %s",
-            ts_prefix(), src_port, pinfo.id, pinfo.key, dst_ep)
-        T.record("lead_in_sent", src_port, lead_proto, dst_ep)
+        local n_pkts = T.get_adaptive_leadin_count(lead_proto, cfg.engine_mode)
+        last_leadin_proto = lead_proto
+        last_leadin_cnt   = n_pkts
+        local sizes = { 48, 96, 144, 192, 240 }
+        local sz_lbls = {}
+        for i = 1, n_pkts do sz_lbls[#sz_lbls + 1] = sizes[i] .. "B" end
+        log_msg("%s [LEAD-IN] Client :%d -> %dx Fake/Lead-In (%s) [%d:%s] -> Direct %s",
+            ts_prefix(), src_port, n_pkts, table.concat(sz_lbls, "/"), pinfo.id, pinfo.key, dst_ep)
+        T.record("lead_in_sent", src_port, lead_proto, string.format("%s (%dx)", dst_ep, n_pkts))
         local ts_now = os.time()
-        local sizes = { 48, 96, 144 }
-        for idx = 1, 3 do
+        for idx = 1, n_pkts do
             local sz = sizes[idx]
             C.build_lead_payload(lead_proto, sz, idx, ts_now, ts_now, lead_buf)
             local total = sess.is_v6
@@ -911,6 +919,11 @@ local function run_engine(cfg)
                             local next_g = T.report_grace_outcome(target_ep_str, cfg.engine_mode, true)
                             log_msg("%s [AI GRACE] Direct RX healthy -> Next %s grace tuned to %.1fs",
                                 ts_prefix(), is_wg and "WireGuard" or "QUIC", next_g / 1000.0)
+                            if last_leadin_proto and last_leadin_cnt then
+                                local next_l = T.report_leadin_outcome(last_leadin_proto, cfg.engine_mode, last_leadin_cnt, true)
+                                log_msg("%s [AI LEAD-IN] %dx healthy -> Next [%d] lead-in count: %dx",
+                                    ts_prefix(), last_leadin_cnt, last_leadin_proto, next_l)
+                            end
                         end
                         log_msg("%s [LIVE AI] %s | TX: %.1f KB/s | RX: %.1f KB/s | Pkts: %d/%d",
                             ts_prefix(), T.live.active_endpoint, tx_kbs, rx_kbs, T.live.direct_tx_pkts, T.live.direct_rx_pkts)

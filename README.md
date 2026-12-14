@@ -63,6 +63,7 @@ Full named selection menu (`0..17`) using raw `uint8_t` FFI buffers and `bit.*` 
 - **Full Dual-Stack IPv4 & IPv6 Support (incl. Cross-Family Translation):** Supports IPv4 and IPv6 for both Relay Server and Cloudflare WARP endpoints (`2606:4700:100::/46`, `2606:4700:d0::/47`, and custom endpoints), using `ws2_32` + `iphlpapi` (`GetBestInterfaceEx`) to resolve local interface indices and seamlessly bridge IPv4↔IPv6 when Relay and WARP use different address families.
 - **Zero-Blocking `warp-cli --listen --json status` Watcher:** Monitors Official WARP's exact daemon state via Win32 pipes (`CreatePipe` + `PeekNamedPipe`) with zero hot-path blocking.
 - **AI-Adaptive Post-Connect Grace (`1.0s`–`5.0s`):** Routes the initial handshake via Relay until `warp-cli` reports `Connected`, waits an AI-tuned grace window (`1.0s` default for WireGuard, `3.5s` default for QUIC/MASQUE, persisted in `brain_state.json`), and switches to Direct Wire-Speed. All subsequent traffic—including re-handshakes and 120s WireGuard rekeys—stays Direct until `warp-cli` disconnects.
+- **AI-Adaptive Pre-Direct Fake/Lead-In (`3`–`5` Packets):** Before sending real Direct traffic after migration, injects a UCB1-tuned burst of `3` to `5` fake/lead-in packets (`48B`–`240B`) using the exact selected camouflage protocol (`brain_state.json`), learning which burst size yields the cleanest Direct RX flow per protocol.
 
 ### 4. Ultra-Lightweight Linux Epoll Relay (`server.lua`)
 - Direct `ffi.C` bindings to Linux `socket`, `bind`, `recvfrom`, `sendto`, and `epoll` (`__attribute__((packed))`).
