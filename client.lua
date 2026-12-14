@@ -83,6 +83,48 @@ ffi.cdef[[
     int      FlushConsoleInputBuffer(void *hConsoleInput);
     uint32_t GetLastError(void);
     void     Sleep(uint32_t dwMilliseconds);
+
+    typedef struct {
+        uint32_t nLength;
+        void    *lpSecurityDescriptor;
+        int32_t  bInheritHandle;
+    } WME_SECURITY_ATTRIBUTES;
+
+    typedef struct {
+        uint32_t    cb;
+        const char *lpReserved;
+        const char *lpDesktop;
+        const char *lpTitle;
+        uint32_t    dwX;
+        uint32_t    dwY;
+        uint32_t    dwXSize;
+        uint32_t    dwYSize;
+        uint32_t    dwXCountChars;
+        uint32_t    dwYCountChars;
+        uint32_t    dwFillAttribute;
+        uint32_t    dwFlags;
+        uint16_t    wShowWindow;
+        uint16_t    cbReserved2;
+        uint8_t    *lpReserved2;
+        void       *hStdInput;
+        void       *hStdOutput;
+        void       *hStdError;
+    } WME_STARTUPINFOA;
+
+    typedef struct {
+        void    *hProcess;
+        void    *hThread;
+        uint32_t dwProcessId;
+        uint32_t dwThreadId;
+    } WME_PROCESS_INFORMATION;
+
+    int CreatePipe(void **hReadPipe, void **hWritePipe, WME_SECURITY_ATTRIBUTES *lpPipeAttributes, uint32_t nSize);
+    int SetHandleInformation(void *hObject, uint32_t dwMask, uint32_t dwFlags);
+    int CreateProcessA(const char *lpApplicationName, char *lpCommandLine, void *lpProcessAttributes, void *lpThreadAttributes, int bInheritHandles, uint32_t dwCreationFlags, void *lpEnvironment, const char *lpCurrentDirectory, WME_STARTUPINFOA *lpStartupInfo, WME_PROCESS_INFORMATION *lpProcessInformation);
+    int PeekNamedPipe(void *hNamedPipe, void *lpBuffer, uint32_t nBufferSize, uint32_t *lpBytesRead, uint32_t *lpTotalBytesAvail, uint32_t *lpBytesLeftThisMessage);
+    int ReadFile(void *hFile, void *lpBuffer, uint32_t nNumberOfBytesToRead, uint32_t *lpNumberOfBytesRead, void *lpOverlapped);
+    int TerminateProcess(void *hProcess, uint32_t uExitCode);
+    int CloseHandle(void *hObject);
 ]]
 
 local wd    = ffi.load("WinDivert")
@@ -172,19 +214,34 @@ local function load_config()
     local port = tonumber(s:match('"relay_port"%s*:%s*(%d+)'))
     local t_ip = s:match('"target_ip"%s*:%s*"([^"]+)"')
     local t_port = tonumber(s:match('"target_port"%s*:%s*(%d+)'))
+    local m_ip = s:match('"masque_target_ip"%s*:%s*"([^"]+)"')
+    local m_port = tonumber(s:match('"masque_target_port"%s*:%s*(%d+)'))
+    local w_ip = s:match('"wg_target_ip"%s*:%s*"([^"]+)"')
+    local w_port = tonumber(s:match('"wg_target_port"%s*:%s*(%d+)'))
     if ip then ip = ip:gsub("^%[", ""):gsub("%]$", "") end
     if t_ip then t_ip = t_ip:gsub("^%[", ""):gsub("%]$", "") end
+    if m_ip then m_ip = m_ip:gsub("^%[", ""):gsub("%]$", "") end
+    if w_ip then w_ip = w_ip:gsub("^%[", ""):gsub("%]$", "") end
     local proto = tonumber(s:match('"proto_id"%s*:%s*(%d+)'))
+    local t_mtu = tonumber(s:match('"tunnel_mtu"%s*:%s*(%d+)'))
+    if t_mtu then t_mtu = math.max(1280, math.min(1380, t_mtu)) end
     local w_mode = s:match('"warp_mode"%s*:%s*"([^"]+)"')
-    local w_cfg = s:match('"warp_configured"%s*:%s*(true|false)')
-    local w_ac  = s:match('"warp_auto_connect"%s*:%s*(true|false)')
+    local e_mode = s:match('"engine_mode"%s*:%s*"([^"]+)"')
+    local w_cfg = s:match('"warp_configured"%s*:%s*(%a+)')
+    local w_ac  = s:match('"warp_auto_connect"%s*:%s*(%a+)')
     return {
         relay_ip = ip,
         relay_port = port,
         target_ip = t_ip,
         target_port = t_port,
+        masque_target_ip = m_ip,
+        masque_target_port = m_port,
+        wg_target_ip = w_ip,
+        wg_target_port = w_port,
         proto_id = proto,
+        tunnel_mtu = t_mtu or 1280,
         warp_mode = w_mode,
+        engine_mode = (e_mode == "wireguard") and "wireguard" or "masque",
         warp_configured = (w_cfg == "true"),
         warp_auto_connect = (w_ac == "true"),
     }
@@ -194,9 +251,13 @@ local function save_config(c)
     local f = io.open(CONFIG_FILE, "w")
     if not f then return end
     f:write(string.format(
-        '{\n  "relay_ip": "%s",\n  "relay_port": %d,\n  "target_ip": "%s",\n  "target_port": %d,\n  "proto_id": %d,\n  "warp_mode": "%s",\n  "warp_configured": %s,\n  "warp_auto_connect": %s\n}\n',
-        c.relay_ip, c.relay_port, c.target_ip or "162.159.198.2", c.target_port or 8095,
-        c.proto_id or 7, c.warp_mode or "manual",
+        '{\n  "engine_mode": "%s",\n  "relay_ip": "%s",\n  "relay_port": %d,\n  "target_ip": "%s",\n  "target_port": %d,\n  "masque_target_ip": "%s",\n  "masque_target_port": %d,\n  "wg_target_ip": "%s",\n  "wg_target_port": %d,\n  "proto_id": %d,\n  "tunnel_mtu": %d,\n  "warp_mode": "%s",\n  "warp_configured": %s,\n  "warp_auto_connect": %s\n}\n',
+        c.engine_mode or "masque",
+        c.relay_ip, c.relay_port,
+        c.target_ip or C.WARP_DEFAULT_IP, c.target_port or C.WARP_DEFAULT_PORT,
+        c.masque_target_ip or C.WARP_DEFAULT_IP, c.masque_target_port or C.WARP_DEFAULT_PORT,
+        c.wg_target_ip or C.WG_DEFAULT_IP, c.wg_target_port or C.WG_DEFAULT_PORT,
+        c.proto_id or 7, c.tunnel_mtu or 1280, c.warp_mode or "manual",
         tostring(c.warp_configured == true), tostring(c.warp_auto_connect == true)
     ))
     f:close()
@@ -223,26 +284,35 @@ local quic_bytes = ffi.new("uint8_t[16]")
 local con_rec   = ffi.new("WME_INPUT_RECORD[8]")
 local con_read  = ffi.new("uint32_t[1]")
 
-local function build_masque_filter(target_ip_str, target_port, target_is_v6, relay_ip_str, relay_port, relay_is_v6)
+local function build_engine_filter(target_ip_str, target_port, target_is_v6, relay_ip_str, relay_port, relay_is_v6, is_wg)
     local ip_dst_v4 = target_is_v6
         and "((ip.DstAddr >= 162.159.192.0 and ip.DstAddr <= 162.159.203.255) or (ip.DstAddr >= 188.114.96.0 and ip.DstAddr <= 188.114.99.255))"
         or  string.format("((ip.DstAddr >= 162.159.192.0 and ip.DstAddr <= 162.159.203.255) or (ip.DstAddr >= 188.114.96.0 and ip.DstAddr <= 188.114.99.255) or ip.DstAddr == %s)", target_ip_str)
     local ip_dst_v6 = target_is_v6
-        and string.format("((ipv6.DstAddr >= 2606:4700:100:: and ipv6.DstAddr <= 2606:4700:103:ffff:ffff:ffff:ffff:ffff) or ipv6.DstAddr == %s)", target_ip_str)
-        or  "(ipv6.DstAddr >= 2606:4700:100:: and ipv6.DstAddr <= 2606:4700:103:ffff:ffff:ffff:ffff:ffff)"
+        and string.format("((ipv6.DstAddr >= 2606:4700:100:: and ipv6.DstAddr <= 2606:4700:103:ffff:ffff:ffff:ffff:ffff) or (ipv6.DstAddr >= 2606:4700:d0:: and ipv6.DstAddr <= 2606:4700:d1:ffff:ffff:ffff:ffff:ffff) or ipv6.DstAddr == %s)", target_ip_str)
+        or  "((ipv6.DstAddr >= 2606:4700:100:: and ipv6.DstAddr <= 2606:4700:103:ffff:ffff:ffff:ffff:ffff) or (ipv6.DstAddr >= 2606:4700:d0:: and ipv6.DstAddr <= 2606:4700:d1:ffff:ffff:ffff:ffff:ffff))"
 
     local ip_src_v4 = ip_dst_v4:gsub("ip%.DstAddr", "ip.SrcAddr")
     local ip_src_v6 = ip_dst_v6:gsub("ipv6%.DstAddr", "ipv6.SrcAddr")
 
-    local p_dst = string.format(
-        "(udp.DstPort == 8095 or udp.DstPort == 8595 or udp.DstPort == 8642 or udp.DstPort == 8742 or " ..
-        "udp.DstPort == 8854 or udp.DstPort == 8886 or udp.DstPort == 8943 or udp.DstPort == 443 or " ..
-        "udp.DstPort == 500 or udp.DstPort == 1701 or udp.DstPort == 4443 or " ..
-        "udp.DstPort == 4500 or udp.DstPort == 8443 or (udp.DstPort >= 5200 and udp.DstPort <= 5205) or " ..
-        "udp.DstPort == 7152 or udp.DstPort == 7156 or udp.DstPort == 7284 or udp.DstPort == 7559 or " ..
-        "udp.DstPort == 7815 or udp.DstPort == 9034 or udp.DstPort == 9088 or udp.DstPort == 9389 or " ..
-        "udp.DstPort == 9408 or udp.DstPort == 9555 or udp.DstPort == %d)", target_port
-    )
+    local p_dst
+    if is_wg then
+        p_dst = string.format(
+            "(udp.DstPort == 2408 or udp.DstPort == 500 or udp.DstPort == 1701 or udp.DstPort == 4500 or " ..
+            "udp.DstPort == 443 or udp.DstPort == 894 or udp.DstPort == 988 or udp.DstPort == 2506 or " ..
+            "udp.DstPort == 4198 or udp.DstPort == %d)", target_port
+        )
+    else
+        p_dst = string.format(
+            "(udp.DstPort == 8095 or udp.DstPort == 8595 or udp.DstPort == 8642 or udp.DstPort == 8742 or " ..
+            "udp.DstPort == 8854 or udp.DstPort == 8886 or udp.DstPort == 8943 or udp.DstPort == 443 or " ..
+            "udp.DstPort == 500 or udp.DstPort == 1701 or udp.DstPort == 4443 or " ..
+            "udp.DstPort == 4500 or udp.DstPort == 8443 or (udp.DstPort >= 5200 and udp.DstPort <= 5205) or " ..
+            "udp.DstPort == 7152 or udp.DstPort == 7156 or udp.DstPort == 7284 or udp.DstPort == 7559 or " ..
+            "udp.DstPort == 7815 or udp.DstPort == 9034 or udp.DstPort == 9088 or udp.DstPort == 9389 or " ..
+            "udp.DstPort == 9408 or udp.DstPort == 9555 or udp.DstPort == %d)", target_port
+        )
+    end
     local p_src = p_dst:gsub("udp%.DstPort", "udp.SrcPort")
 
     local in_v4 = (not relay_is_v6)
@@ -349,17 +419,123 @@ local function write_l3_udp_hdr(buf, is_v6, src_ip, dst_ip, src_port, dst_port, 
     end
 end
 
-local function run_masque_engine(cfg)
+local function start_warp_watcher(warp_cli_bin)
+    if not warp_cli_bin or warp_cli_bin == "" then return { active = false } end
+    local sa = ffi.new("WME_SECURITY_ATTRIBUTES")
+    sa.nLength = ffi.sizeof("WME_SECURITY_ATTRIBUTES")
+    sa.lpSecurityDescriptor = nil
+    sa.bInheritHandle = 1
+
+    local hRead  = ffi.new("void*[1]")
+    local hWrite = ffi.new("void*[1]")
+    if ffi.C.CreatePipe(hRead, hWrite, sa, 0) == 0 then
+        return { active = false }
+    end
+    ffi.C.SetHandleInformation(hRead[0], 1, 0) -- HANDLE_FLAG_INHERIT = 1 (parent read end not inherited)
+
+    local si = ffi.new("WME_STARTUPINFOA")
+    si.cb = ffi.sizeof("WME_STARTUPINFOA")
+    si.dwFlags = 0x00000100 -- STARTF_USESTDHANDLES
+    si.hStdInput  = nil
+    si.hStdOutput = hWrite[0]
+    si.hStdError  = hWrite[0]
+
+    local pi = ffi.new("WME_PROCESS_INFORMATION")
+    local cmd_str = string.format('"%s" --listen --json status', warp_cli_bin)
+    local cmd_buf = ffi.new("char[?]", #cmd_str + 1, cmd_str)
+
+    local ok = ffi.C.CreateProcessA(nil, cmd_buf, nil, nil, 1, 0x08000000, nil, nil, si, pi) -- CREATE_NO_WINDOW
+    ffi.C.CloseHandle(hWrite[0])
+    if ok == 0 then
+        ffi.C.CloseHandle(hRead[0])
+        return { active = false }
+    end
+    ffi.C.CloseHandle(pi.hThread)
+    return {
+        active      = true,
+        hRead       = hRead[0],
+        hProcess    = pi.hProcess,
+        buf         = "",
+        last_status = nil,
+        read_buf    = ffi.new("uint8_t[4096]"),
+        avail       = ffi.new("uint32_t[1]"),
+        nread       = ffi.new("uint32_t[1]"),
+    }
+end
+
+local function poll_warp_watcher(w)
+    if not w or not w.active then return nil end
+    if ffi.C.PeekNamedPipe(w.hRead, nil, 0, nil, w.avail, nil) == 0 then
+        w.active = false
+        return "ERROR"
+    end
+    local latest = nil
+    while w.avail[0] > 0 do
+        local to_read = math.min(w.avail[0], 4096)
+        if ffi.C.ReadFile(w.hRead, w.read_buf, to_read, w.nread, nil) == 0 or w.nread[0] == 0 then
+            w.active = false
+            return latest or "ERROR"
+        end
+        w.buf = w.buf .. ffi.string(w.read_buf, w.nread[0])
+        while true do
+            local nl = w.buf:find("\n", 1, true)
+            if not nl then break end
+            local line = w.buf:sub(1, nl - 1)
+            w.buf = w.buf:sub(nl + 1)
+            local st = line:match('"status"%s*:%s*"([^"]+)"')
+            if st then
+                latest = st
+                w.last_status = st
+            end
+        end
+        if ffi.C.PeekNamedPipe(w.hRead, nil, 0, nil, w.avail, nil) == 0 then
+            w.active = false
+            break
+        end
+    end
+    return latest
+end
+
+local function stop_warp_watcher(w)
+    if not w then return end
+    if w.hProcess then
+        ffi.C.TerminateProcess(w.hProcess, 0)
+        ffi.C.CloseHandle(w.hProcess)
+        w.hProcess = nil
+    end
+    if w.hRead then
+        ffi.C.CloseHandle(w.hRead)
+        w.hRead = nil
+    end
+    w.active = false
+end
+
+local function is_cf_endpoint(ip_ptr, port, is_v6, target_is_v6, target_ip_bytes, target_port, is_wg)
+    local ip_ok
+    if is_v6 then
+        ip_ok = C.is_cloudflare_ip_v6(ip_ptr)
+            or (target_is_v6 and C.bytes_equal(ip_ptr, target_ip_bytes, 16))
+    else
+        ip_ok = C.is_cloudflare_ip_v4(ip_ptr[0], ip_ptr[1], ip_ptr[2])
+            or (not target_is_v6 and C.bytes_equal(ip_ptr, target_ip_bytes, 4))
+    end
+    if not ip_ok then return false end
+    return (is_wg and C.is_cloudflare_wg_port(port) or C.is_cloudflare_port(port)) or (port == target_port)
+end
+
+local function run_engine(cfg)
+    local is_wg = (cfg.engine_mode == "wireguard")
+    local def_ip = is_wg and C.WG_DEFAULT_IP or C.WARP_DEFAULT_IP
     local target_is_v6 = C.is_ipv6_str(cfg.target_ip)
     local target_ip_bytes = ffi.new(target_is_v6 and "uint8_t[16]" or "uint8_t[4]")
     if target_is_v6 then
         if not C.parse_ipv6_str(cfg.target_ip, target_ip_bytes) then
             target_is_v6 = false
             target_ip_bytes = ffi.new("uint8_t[4]")
-            C.parse_ipv4_str("162.159.198.2", target_ip_bytes)
+            C.parse_ipv4_str(def_ip, target_ip_bytes)
         end
     elseif not C.parse_ipv4_str(cfg.target_ip, target_ip_bytes) then
-        C.parse_ipv4_str("162.159.198.2", target_ip_bytes)
+        C.parse_ipv4_str(def_ip, target_ip_bytes)
     end
 
     local relay_is_v6 = C.is_ipv6_str(cfg.relay_ip)
@@ -374,38 +550,57 @@ local function run_masque_engine(cfg)
     local relay_ep_str  = C.format_endpoint(cfg.relay_ip, cfg.relay_port, relay_is_v6)
     local target_ep_str = C.format_endpoint(cfg.target_ip, cfg.target_port, target_is_v6)
 
-    local filter = build_masque_filter(cfg.target_ip, cfg.target_port, target_is_v6, cfg.relay_ip, cfg.relay_port, relay_is_v6)
+    local filter = build_engine_filter(cfg.target_ip, cfg.target_port, target_is_v6, cfg.relay_ip, cfg.relay_port, relay_is_v6, is_wg)
     T.init_session_log("wme_session.log")
-    T.session_meta.engine_mode     = "masque"
+    T.session_meta.engine_mode     = is_wg and "wireguard" or "masque"
     T.session_meta.relay_endpoint  = relay_ep_str
     T.session_meta.target_endpoint = target_ep_str
     T.session_meta.warp_auto_setup = cfg.warp_auto_setup == true
     T.session_meta.warp_mode       = cfg.warp_mode or "manual"
-    T.session_meta.migration_rule  = "BiDi-1RTT (30rx+45tx >=6.5s) / 8.5s Cap"
+    T.session_meta.migration_rule  = "Official WARP Connected-Driven (AI Grace 1.0s-5.0s, Rekeys Direct)"
 
     log_msg("=========================================================================")
-    log_msg("  WinDivert QUIC / MASQUE Engine (LuaJIT 2.1 + FFI Zero-Alloc)")
+    log_msg("  %s (LuaJIT 2.1 + FFI Zero-Alloc)", is_wg and "WinDivert WireGuard / WARP Engine" or "WinDivert QUIC / MASQUE Engine")
     log_msg("=========================================================================")
     log_msg("  Relay Server   : %s (%s)", relay_ep_str, relay_is_v6 and "IPv6" or "IPv4")
     log_msg("  WARP Target    : %s (%s)", target_ep_str, target_is_v6 and "IPv6" or "IPv4")
     log_msg("  WARP Mode      : %s%s", cfg.warp_mode or "manual", cfg.warp_auto_setup and " (Auto-Configured)" or "")
     log_msg("  Initial Mask   : %s", C.format_protocol_label(cfg.proto_id))
-    log_msg("  Route Mode     : BiDi Event-Driven 1-RTT Migration + Dual-Stack IPv4/IPv6")
+    log_msg("  Route Mode     : %s + Dual-Stack IPv4/IPv6", T.session_meta.migration_rule)
     log_msg("  Unified Logs   : Console + wme_session.log + ai_report.json")
     log_msg("  Controls       : [ENTER] Re-Arm Relay | [S] Save AI Report | [Ctrl+C] Exit")
     log_msg("=========================================================================\n")
     if not route_ok then
-        log_msg("[WARN] No local %s route to Relay %s detected (cross-family translation requires local %s).",
-            relay_is_v6 and "IPv6" or "IPv4", relay_ep_str, relay_is_v6 and "IPv6" or "IPv4")
+        local rmsg = string.format("No local %s route to Relay %s detected", relay_is_v6 and "IPv6" or "IPv4", relay_ep_str)
+        log_msg("[WARN] %s (cross-family translation requires local %s).", rmsg, relay_is_v6 and "IPv6" or "IPv4")
+        T.record_error("route_check", rmsg)
     end
 
-    local handle = wd.WinDivertOpen(filter, 0, 0, 0)
-    if handle == INVALID_HANDLE then
-        log_msg("[ERROR] WinDivertOpen failed (err=%d). Run as Administrator with WinDivert.dll/sys.", ffi.C.GetLastError())
+    local warp_watcher = start_warp_watcher(cfg.warp_cli_bin)
+    if not warp_watcher.active then
+        log_msg("[ERROR] Could not start Official WARP status watcher (warp-cli --listen --json status).")
+        T.record_error("warp_watcher", "Failed to start warp-cli --listen --json status")
+        T.flush_json("ai_report.json")
         T.close_session_log()
         return
     end
-    log_msg("[*] WinDivert handle active. Waiting for WARP QUIC packets...")
+    log_msg("[*] Official WARP status watcher active (warp-cli --listen --json status).")
+    local warp_connected = false
+    local warp_migrated  = false
+    local pending_mig_at = nil
+    local grace_reported = false
+
+    local handle = wd.WinDivertOpen(filter, 0, 0, 0)
+    if handle == INVALID_HANDLE then
+        local err = ffi.C.GetLastError()
+        log_msg("[ERROR] WinDivertOpen failed (err=%d). Run as Administrator with WinDivert.dll/sys.", err)
+        T.record_error("WinDivertOpen", "err=" .. err)
+        T.flush_json("ai_report.json")
+        stop_warp_watcher(warp_watcher)
+        T.close_session_log()
+        return
+    end
+    log_msg("[*] WinDivert handle active. Waiting for WARP %s packets...", is_wg and "WireGuard" or "QUIC")
     if cfg.warp_auto_connect and cfg.warp_cli_bin then
         log_msg("[*] Auto-connecting Official Cloudflare WARP client...")
         os.execute(string.format('start "" /B "%s" connect >nul 2>&1', cfg.warp_cli_bin))
@@ -437,13 +632,16 @@ local function run_masque_engine(cfg)
     local hb_flush_cnt = 0
     local last_warp_reconnect_ms = 0
 
-    local function reset_unmigrated_timers(new_proto_id)
-        local now_r = T.now_ms()
-        for _, s in pairs(sessions) do
-            if not s.migrated then
-                s.start_ms = now_r
-                if new_proto_id then s.proto_id = new_proto_id end
-            end
+    local function rearm_relay_state(reason_lbl)
+        warp_connected = false
+        warp_migrated  = false
+        pending_mig_at = nil
+        relay_locked   = false
+        stall_tx_since_rx = 0
+        sessions = {}
+        T.enter_phase(T.PHASE_HANDSHAKE)
+        if reason_lbl then
+            T.record("relay_rearmed", 0, 0, reason_lbl)
         end
     end
 
@@ -458,72 +656,57 @@ local function run_masque_engine(cfg)
                 log_msg("%s [AI PORT GUARD] Port %d stalled >=2x -> Cooling down for 120s", ts_prefix(), active_port)
             end
         end
+        local zero_rx_stall = (T.live.direct_rx_pkts == rx_at_lock)
+        if zero_rx_stall then
+            T.report_grace_outcome(target_ep_str, cfg.engine_mode, false)
+        end
         T.enter_phase(T.PHASE_AUTO_REARM)
         T.stat_stall(proto_id)
         if T.on_policy_stall() then
             log_msg("%s [AUTO-ROLLBACK] Evolved policy reverted (<1ms)", ts_prefix())
         end
         local attr, domain, pat = T.attribute_and_discover()
-        local is_regime = T.check_regime_change()
-        if is_regime then
+        if T.check_regime_change() then
             log_msg("%s [AI REGIME CHANGE] Multi-path degradation in <30s (%s | %s)", ts_prefix(), domain, attr)
-            local ok_syn = T.synthesize_policy_from_features()
-            if ok_syn then
+            if T.synthesize_policy_from_features() then
                 log_msg("%s [AI POLICY SYNTH] Generated & contract-verified evolved_policy.lua", ts_prefix())
             end
         end
         T.record("stall_detected", port, proto_id, reason .. " | " .. domain .. " | " .. attr .. (pat and (" | " .. pat) or ""))
         T.flush_json("ai_report.json")
-        relay_locked = false
-        stall_tx_since_rx = 0
+        rearm_relay_state(nil)
         T.reset_path_monitor()
         hb_last_ms = T.now_ms()
         hb_last_tx_b = T.live.direct_tx_bytes
         hb_last_rx_b = T.live.direct_rx_bytes
 
-        local stalled_sess = sessions[port]
-        if stalled_sess and stalled_sess.migrated then
-            stalled_sess.migrated = false
-            stalled_sess.relay_fallback = true
-            stalled_sess.hs_confirmed = false
-            stalled_sess.hs_confirmed_ms = 0
-            stalled_sess.post_hs_1rtt = 0
-            stalled_sess.srv_1rtt = 0
-            stalled_sess.short_1rtt = 0
-            stalled_sess.srv_hs = 0
-            stalled_sess.srv_in_pkts = 0
-            stalled_sess.start_ms = hb_last_ms
-        end
-
         consecutive_stalls = consecutive_stalls + 1
-        local switched_id = nil
         if cfg.proto_id == 0 then
             active_proto_id = T.pick_smart_mask(C.MASQUE_TIER1_PROTO_IDS, proto_id)
             last_auto_id = active_proto_id
-            switched_id = active_proto_id
             log_msg("%s [AI SMART MASK] Rotating to Mask %s", ts_prefix(), C.format_protocol_label(active_proto_id))
-        elseif consecutive_stalls >= 2 then
+        elseif consecutive_stalls >= 2 or zero_rx_stall then
             active_proto_id = T.pick_smart_mask(C.MASQUE_TIER1_PROTO_IDS, proto_id)
-            switched_id = active_proto_id
-            log_msg("%s [AI AUTO-ESCALATE] Mask %d stalled 2x -> Switching to Mask %s",
+            log_msg("%s [AI AUTO-ESCALATE] Mask %d stalled -> Switching to Mask %s",
                 ts_prefix(), proto_id, C.format_protocol_label(active_proto_id))
         end
-        if cfg.warp_auto_connect and cfg.warp_cli_bin and consecutive_stalls >= 2 and (hb_last_ms - last_warp_reconnect_ms) >= 15000 then
+        if cfg.warp_auto_connect and cfg.warp_cli_bin and (consecutive_stalls >= 2 or zero_rx_stall) and (hb_last_ms - last_warp_reconnect_ms) >= 12000 then
             last_warp_reconnect_ms = hb_last_ms
             consecutive_stalls = 0
-            log_msg("%s [AI SMART RECONNECT] Rotating WARP port to escape stalled/throttled 5-tuple...", ts_prefix())
+            log_msg("%s [AI SMART RECONNECT] Reconnecting WARP for fresh 5-tuple...", ts_prefix())
             os.execute(string.format('start "" /B cmd /c ""%s" disconnect >nul 2>&1 & timeout /t 1 /nobreak >nul & "%s" connect >nul 2>&1"',
                 cfg.warp_cli_bin, cfg.warp_cli_bin))
         elseif consecutive_stalls >= 2 and cfg.proto_id ~= 0 then
             consecutive_stalls = 0
         end
-        reset_unmigrated_timers(switched_id)
     end
 
     local function send_pkt(buf, len, addr, tag)
         if wd.WinDivertSend(handle, buf, len, send_len, addr) == 0 then
+            local err = ffi.C.GetLastError()
             log_msg("%s [WARN] WinDivertSend(%s, len=%d, v6=%d, out=%d) failed err=%d",
-                ts_prefix(), tag or "?", len, addr.IPv6, addr.Outbound, ffi.C.GetLastError())
+                ts_prefix(), tag or "?", len, addr.IPv6, addr.Outbound, err)
+            T.record_error("WinDivertSend", string.format("%s len=%d err=%d", tag or "?", len, err))
             return false
         end
         return true
@@ -563,16 +746,15 @@ local function run_masque_engine(cfg)
 
     local function send_direct_lead_in(sess, src_port, base_addr)
         local dst_port = sess.target_port
-        local proto_id = sess.proto_id
-        local lead_proto = (proto_id == 2 or proto_id == 3) and 7 or proto_id
+        local lead_proto = (sess.proto_id == 0) and active_proto_id or sess.proto_id
         local pinfo = C.get_protocol_by_id(lead_proto)
         local dst_ep = C.format_endpoint(C.format_ip(sess.target_ip, sess.is_v6), dst_port, sess.is_v6)
-        log_msg("%s [LEAD-IN] Client :%d -> 2x Non-QUIC (48B/96B) [%d:%s] -> Direct %s",
+        log_msg("%s [LEAD-IN] Client :%d -> 3x Fake/Lead-In (48B/96B/144B) [%d:%s] -> Direct %s",
             ts_prefix(), src_port, pinfo.id, pinfo.key, dst_ep)
         T.record("lead_in_sent", src_port, lead_proto, dst_ep)
         local ts_now = os.time()
-        local sizes = { 48, 96 }
-        for idx = 1, 2 do
+        local sizes = { 48, 96, 144 }
+        for idx = 1, 3 do
             local sz = sizes[idx]
             C.build_lead_payload(lead_proto, sz, idx, ts_now, ts_now, lead_buf)
             local total = sess.is_v6
@@ -589,19 +771,85 @@ local function run_masque_engine(cfg)
         end
     end
 
+    local function complete_migration()
+        if warp_migrated then return end
+        warp_migrated = true
+        local now_c = T.now_ms()
+        local mig_cnt = 0
+        local first_port, first_sess = 0, nil
+        for kp, sp in pairs(sessions) do
+            if not sp.migrated then
+                sp.migrated = true
+                sp.pending_lead_in = true
+                mig_cnt = mig_cnt + 1
+                local dt = now_c - (sp.start_ms or now_c)
+                T.stat_migrated(sp.proto_id, dt, true)
+                T.record("migration_triggered", kp, sp.proto_id, "Official WARP Connected", dt)
+                if not first_sess then first_port = kp; first_sess = sp end
+            end
+        end
+        T.enter_phase(T.PHASE_MIGRATION)
+        if not relay_locked then
+            relay_locked = true
+            lock_time_ms = now_c
+            rx_at_lock   = T.live.direct_rx_pkts
+            stall_tx_since_rx = 0
+            hb_last_ms   = lock_time_ms
+            hb_last_tx_b = T.live.direct_tx_bytes
+            hb_last_rx_b = T.live.direct_rx_bytes
+            T.reset_path_monitor()
+            if first_sess then
+                active_port = first_sess.target_port
+                T.live.active_endpoint = first_sess.ep_str
+                T.ep_mark_migrated(first_sess.ep_str)
+            end
+            T.enter_phase(T.PHASE_DIRECT_1RTT)
+            T.record("relay_locked", first_port, first_sess and first_sess.proto_id or active_proto_id, "Official WARP Connected")
+        end
+        log_msg("\n%s [WARP CONNECTED -> DIRECT] Official WARP Connected (%d session(s) migrated). All traffic & rekeys now Direct!",
+            ts_prefix(), mig_cnt)
+        T.flush_json("ai_report.json")
+        T.print_diagnostic_summary()
+    end
+
+    local function apply_warp_status(st)
+        if not st then return end
+        if st == "ERROR" then
+            log_msg("%s [WARN] warp-cli status watcher exited unexpectedly.", ts_prefix())
+            T.record_error("warp_watcher", "warp-cli --listen --json status exited unexpectedly")
+            return
+        end
+        if st == "Connected" and not warp_connected then
+            warp_connected = true
+            grace_reported = false
+            local grace_ms = T.get_adaptive_grace_ms(target_ep_str, cfg.engine_mode)
+            pending_mig_at = T.now_ms() + grace_ms
+            log_msg("\n%s [WARP STATUS] Official WARP Connected -> AI Grace %.1fs (%s) before Direct...",
+                ts_prefix(), grace_ms / 1000.0, is_wg and "WireGuard" or "QUIC")
+        elseif (st == "Disconnected" or st == "Connecting") and not warp_migrated and (warp_connected or pending_mig_at) then
+            rearm_relay_state("WARP " .. st)
+            grace_reported = false
+            log_msg("\n%s [WARP STATUS] Official WARP -> %s (pre-migration). Relay Re-Armed.", ts_prefix(), st)
+        elseif (st == "Disconnected" or st == "Connecting") and warp_migrated then
+            log_msg("%s [WARP STATUS] Official WARP -> %s (Direct Lock active — staying Direct; press [ENTER] to re-arm).", ts_prefix(), st)
+        end
+    end
+
     ffi.C.FlushConsoleInputBuffer(hStdin)
     local running = true
     while running do
         loop_tick = loop_tick + 1
+        apply_warp_status(poll_warp_watcher(warp_watcher))
+        if pending_mig_at and not warp_migrated and T.now_ms() >= pending_mig_at then
+            pending_mig_at = nil
+            complete_migration()
+        end
         if band(loop_tick, 63) == 1 then
             local key = check_console_key(hStdin)
             if key == "enter" then
-                if relay_locked then
-                    relay_locked = false
-                    stall_tx_since_rx = 0
-                    reset_unmigrated_timers()
+                if relay_locked or warp_migrated then
+                    rearm_relay_state("User pressed Enter")
                     log_msg("\n%s [RELAY ARMED] Ready for next handshake migration...\n", ts_prefix())
-                    T.record("relay_rearmed", 0, 0, "User pressed Enter")
                 else
                     log_msg("\n%s [RELAY ALREADY ARMED] Ready for handshake migration.\n", ts_prefix())
                 end
@@ -616,8 +864,13 @@ local function run_masque_engine(cfg)
         if ok == 0 then
             local err = ffi.C.GetLastError()
             print(string.format("[WARN] WinDivertRecv failed (err=%d)", err))
-            T.record("error", 0, 0, "WinDivertRecv err=" .. err)
+            T.record_error("WinDivertRecv", "err=" .. err)
             break
+        end
+        apply_warp_status(poll_warp_watcher(warp_watcher))
+        if pending_mig_at and not warp_migrated and T.now_ms() >= pending_mig_at then
+            pending_mig_at = nil
+            complete_migration()
         end
         local nbytes = recv_len[0]
         local parsed, pkt_is_v6, udp_off, src_port, dst_port, udp_len, pay_off, pay_len = parse_l3_udp(pkt_buf, nbytes)
@@ -627,48 +880,24 @@ local function run_masque_engine(cfg)
         end
 
         if addr_in.Outbound == 1 then
-            local src_ip_off = pkt_is_v6 and 8 or 12
-            local dst_ip_off = pkt_is_v6 and 24 or 16
-            local src_ip_ptr = pkt_buf + src_ip_off
-            local dst_ip_ptr = pkt_buf + dst_ip_off
-            local is_cf
-            if pkt_is_v6 then
-                is_cf = C.is_cloudflare_ip_v6(dst_ip_ptr)
-                    or (target_is_v6 and C.bytes_equal(dst_ip_ptr, target_ip_bytes, 16))
-            else
-                is_cf = C.is_cloudflare_ip_v4(dst_ip_ptr[0], dst_ip_ptr[1], dst_ip_ptr[2])
-                    or (not target_is_v6 and C.bytes_equal(dst_ip_ptr, target_ip_bytes, 4))
-            end
-            local port_ok = C.is_cloudflare_port(dst_port) or dst_port == cfg.target_port
-
-            if is_cf and port_ok then
+            local src_ip_ptr = pkt_buf + (pkt_is_v6 and 8 or 12)
+            local dst_ip_ptr = pkt_buf + (pkt_is_v6 and 24 or 16)
+            if is_cf_endpoint(dst_ip_ptr, dst_port, pkt_is_v6, target_is_v6, target_ip_bytes, cfg.target_port, is_wg) then
                 local sess = sessions[src_port]
                 if sess and sess.is_v6 ~= pkt_is_v6 then sess = nil end
-                -- Fast-path: already migrated and Short 1-RTT header (MSB == 0)
-                if sess and sess.migrated and pay_len > 0 and band(pkt_buf[pay_off], 0x80) == 0 then
+                -- Hot fast-path: already migrated via Official WARP Connected -> Direct (all traffic & rekeys)
+                if warp_migrated and sess and sess.migrated then
+                    if sess.pending_lead_in then
+                        sess.pending_lead_in = false
+                        send_direct_lead_in(sess, src_port, addr_in)
+                    end
                     local now_s = T.now_ms()
                     T.live.direct_tx_pkts  = T.live.direct_tx_pkts + 1
                     T.live.direct_tx_bytes = T.live.direct_tx_bytes + pay_len
                     T.observe_tx_pkt(pay_len, now_s)
                     T.ring_push(3, src_port, pay_len, C.QUIC_SHORT_1RTT, 1, now_s)
-                    if stall_tx_since_rx == 0 then
-                        stall_tx_start_ms = now_s
-                    end
-                    stall_tx_since_rx = stall_tx_since_rx + 1
-                    local dyn_stall = T.get_dynamic_stall_ms()
-                    local eff_stall = (now_s - lock_time_ms < 14000) and math.max(dyn_stall, 11000) or dyn_stall
-                    if relay_locked and stall_tx_since_rx >= 3 and (now_s - stall_tx_start_ms) >= eff_stall then
-                        log_msg("%s [STALL DETECTED] No RX for %.1fs (%d TX pkts). Auto Re-Arming...", ts_prefix(), eff_stall / 1000.0, stall_tx_since_rx)
-                        handle_stall_heal(src_port, sess.proto_id, "Dynamic RX stall -> Auto Re-Arm")
-                    else
-                        local is_thr, thr_streak, thr_feat = T.is_path_throttled()
-                        if relay_locked and is_thr and (now_s - lock_time_ms) >= 15000 then
-                            log_msg("%s [AI PATH THROTTLED] Active TX (%.1f KB/s) with choked RX (%.1f KB/s, large=%.2f, %ds) -> Healing path...",
-                                ts_prefix(), thr_feat.tx_kbps, thr_feat.rx_kbps, thr_feat.large_ratio, thr_streak)
-                            handle_stall_heal(src_port, sess.proto_id, "Sustained download throttling -> Auto Re-Arm")
-                        end
-                    end
-                    -- Live 15s Throughput Heartbeat + 15s Evolved Policy Check + Idle Session GC
+                    -- Direct Lock rule: once migrated, never auto-switch back to Relay (manual [ENTER] only)
+                    -- Live 15s Throughput Heartbeat + AI Grace Learning + Idle Session GC
                     if now_s - hb_last_ms >= 15000 and T.live.direct_rx_pkts > 0 then
                         local dt_s = (now_s - hb_last_ms) / 1000.0
                         local tx_kbs = (T.live.direct_tx_bytes - hb_last_tx_b) / 1024.0 / dt_s
@@ -677,21 +906,22 @@ local function run_masque_engine(cfg)
                         hb_last_tx_b = T.live.direct_tx_bytes
                         hb_last_rx_b = T.live.direct_rx_bytes
                         hb_flush_cnt = hb_flush_cnt + 1
+                        if not grace_reported and (T.live.direct_rx_pkts - rx_at_lock) >= 5 then
+                            grace_reported = true
+                            local next_g = T.report_grace_outcome(target_ep_str, cfg.engine_mode, true)
+                            log_msg("%s [AI GRACE] Direct RX healthy -> Next %s grace tuned to %.1fs",
+                                ts_prefix(), is_wg and "WireGuard" or "QUIC", next_g / 1000.0)
+                        end
                         log_msg("%s [LIVE AI] %s | TX: %.1f KB/s | RX: %.1f KB/s | Pkts: %d/%d",
                             ts_prefix(), T.live.active_endpoint, tx_kbs, rx_kbs, T.live.direct_tx_pkts, T.live.direct_rx_pkts)
                         if rx_kbs >= 5.0 then
                             T.bandit_sustain_reward(sess.proto_id, rx_kbs)
                         end
                         for kp, sp in pairs(sessions) do
-                            if (not sp.migrated or sp.relay_fallback) and (now_s - sp.start_ms) > 180000 then sessions[kp] = nil end
+                            if (not sp.migrated) and (now_s - sp.start_ms) > 180000 then sessions[kp] = nil end
                         end
                         if hb_flush_cnt % 4 == 0 then
                             T.flush_json("ai_report.json")
-                        end
-                        local pol_act = T.eval_evolved_policy()
-                        if pol_act and pol_act.action == "DIVERSE_SWITCH" and rx_kbs < 20.0 then
-                            log_msg("%s [EVOLVED POLICY] Pre-emptive diverse switch triggered!", ts_prefix())
-                            handle_stall_heal(src_port, sess.proto_id, "Evolved policy pre-emptive switch")
                         end
                     end
                     wd.WinDivertHelperCalcChecksums(pkt_buf, nbytes, addr_in, 0)
@@ -699,8 +929,19 @@ local function run_masque_engine(cfg)
                     goto continue_loop
                 end
 
-                C.inspect_all_quic_packets(pkt_buf, pay_off, pay_len, quic_kinds, quic_bytes)
-                local qkind = quic_kinds[1]
+                local qkind, is_init_pkt, is_hs_pkt, is_data_pkt
+                if is_wg then
+                    qkind = C.inspect_wireguard_packet(pkt_buf, pay_off, pay_len)
+                    is_init_pkt = (qkind == C.WG_HANDSHAKE_INIT)
+                    is_hs_pkt   = false
+                    is_data_pkt = (qkind == C.WG_TRANSPORT_DATA)
+                else
+                    C.inspect_all_quic_packets(pkt_buf, pay_off, pay_len, quic_kinds, quic_bytes)
+                    qkind = quic_kinds[1]
+                    is_init_pkt = (qkind == C.QUIC_LONG_INITIAL)
+                    is_hs_pkt   = (qkind == C.QUIC_LONG_HANDSHAKE)
+                    is_data_pkt = (qkind == C.QUIC_SHORT_1RTT)
+                end
 
                 if not sess then
                     local chosen = active_proto_id
@@ -721,14 +962,7 @@ local function run_masque_engine(cfg)
                         ep_str = ep_str,
                         proto_id = chosen,
                         migrated = false,
-                        relay_fallback = false,
-                        aux_allowed = false,
-                        hs_confirmed = false,
-                        hs_confirmed_ms = 0,
-                        post_hs_1rtt = 0,
-                        srv_1rtt = 0,
-                        short_1rtt = 0,
-                        srv_hs = 0,
+                        pending_lead_in = false,
                         srv_in_pkts = 0,
                         out_init_unanswered = 0,
                         warmup_done = false,
@@ -746,137 +980,50 @@ local function run_masque_engine(cfg)
                     sess.ep_str = C.format_endpoint(C.format_ip(dst_ip_ptr, pkt_is_v6), dst_port, pkt_is_v6)
                 end
 
-                local needs_warmup = (qkind == C.QUIC_LONG_INITIAL and not sess.warmup_done)
+                local needs_warmup = (is_init_pkt and not sess.warmup_done)
 
-                -- State machine (BiDi Event-Driven 1-RTT Migration + Safety Cap)
+                -- State machine: Official WARP Connected-Driven (Initial via Relay, Rekeys Direct)
                 local action = "relay"
-                local is_primary_mig = false
-                local mig_reason = nil
-                if qkind == C.QUIC_LONG_INITIAL then
-                    if sess.migrated or sess.relay_fallback then
-                        -- Genuine reconnect on a reused port: reset session state cleanly
-                        sess.migrated = false; sess.relay_fallback = false
-                        sess.hs_confirmed = false; sess.hs_confirmed_ms = 0
-                        sess.post_hs_1rtt = 0; sess.srv_1rtt = 0
-                        sess.short_1rtt = 0; sess.srv_hs = 0
-                        sess.srv_in_pkts = 0; sess.out_init_unanswered = 0
-                        sess.warmup_done = false
-                        needs_warmup = true
-                        sess.start_ms = T.now_ms()
+                if warp_migrated then
+                    sess.migrated = true
+                    if sess.pending_lead_in then
+                        sess.pending_lead_in = false
+                        send_direct_lead_in(sess, src_port, addr_in)
                     end
-                    if sess.srv_in_pkts == 0 then
+                    needs_warmup = false
+                    action = "direct"
+                else
+                    if is_init_pkt and sess.srv_in_pkts == 0 then
                         sess.out_init_unanswered = (sess.out_init_unanswered or 0) + 1
-                        if cfg.proto_id == 0 and sess.out_init_unanswered >= 3 and (not relay_locked or sess.aux_allowed) then
+                        if cfg.proto_id == 0 and sess.out_init_unanswered >= 3 then
                             sess.out_init_unanswered = 0
                             sess.proto_id = T.pick_smart_mask(C.MASQUE_TIER1_PROTO_IDS, sess.proto_id)
                             log_msg("%s [AI FAST ROTATE] Client :%d -> 3x unanswered Initial -> Mask %s",
                                 ts_prefix(), src_port, C.format_protocol_label(sess.proto_id))
                         end
                     end
-                    action = "relay"
-                elseif sess.migrated then
-                    action = "direct"
-                elseif sess.relay_fallback then
-                    action = "relay"
-                elseif qkind == C.QUIC_SHORT_1RTT then
-                    if sess.hs_confirmed then
-                        sess.post_hs_1rtt = sess.post_hs_1rtt + 1
-                        local elapsed_hs = T.now_ms() - sess.hs_confirmed_ms
-                        local bidi_ready = (sess.srv_1rtt >= 30 and sess.post_hs_1rtt >= 45 and elapsed_hs >= 6500)
-                        local cap_ready  = (sess.post_hs_1rtt >= 60 and elapsed_hs >= 8500) or (elapsed_hs >= 6500 and sess.post_hs_1rtt >= 180)
-                        if bidi_ready or cap_ready then
-                            sess.migrated = true
-                            is_primary_mig = true
-                            action = "trigger_migration"
-                            mig_reason = bidi_ready and string.format("BiDi 1-RTT (%dtx/%drx)", sess.post_hs_1rtt, sess.srv_1rtt) or "8.5s/180p Cap"
-                        end
-                    else
-                        sess.short_1rtt = sess.short_1rtt + 1
-                        if sess.short_1rtt >= 20 and sess.warmup_done and sess.srv_in_pkts > 0 then
-                            sess.migrated = true
-                            action = "trigger_migration"
-                            mig_reason = "Backup 20 Pkts"
-                        end
-                    end
-                end
-
-                if action == "relay" and relay_locked then
-                    local now_t = T.now_ms()
-                    local lock_age = now_t - lock_time_ms
-                    local no_rx_since_lock = (T.live.direct_rx_pkts == rx_at_lock) and (lock_age >= 2800)
-                    local rx_timed_out     = (lock_age >= 2800) and (last_direct_rx_ms > 0) and ((now_t - last_direct_rx_ms) >= 3500)
-                    if qkind == C.QUIC_LONG_INITIAL and (no_rx_since_lock or rx_timed_out) then
-                        log_msg("\n%s [AUTO RE-ARM] Previous tunnel inactive. Re-arming for Client :%d...", ts_prefix(), src_port)
-                        handle_stall_heal(src_port, sess.proto_id, "WARP reconnect + dead direct path -> Auto Re-Arm")
-                    elseif qkind == C.QUIC_LONG_INITIAL and lock_age >= 2000 then
-                        if not sess.aux_allowed then
-                            sess.aux_allowed = true
-                            if not sess.warmup_done then sess.warmup_done = true; needs_warmup = true end
-                            log_msg("%s [AUX SESSION] Client :%d -> New Initial while tunnel active; routing via Relay", ts_prefix(), src_port)
-                        end
-                    elseif sess.aux_allowed then
-                        -- Auxiliary session in handshake/grace window: allow via Relay
-                    else
-                        T.ring_push(5, src_port, pay_len, qkind, 2)
-                        T.record("verdict_drop", src_port, sess.proto_id, "Relay locked, dropped unmigrated pkt")
+                    if sess.ep_str ~= primary_ep and T.ep_is_cooled_down(sess.ep_str, dst_port) then
+                        T.ring_push(5, src_port, pay_len, qkind, 3)
                         T.stat_drop(sess.proto_id)
-                        goto continue_loop -- VERDICT_DROP
+                        goto continue_loop
                     end
-                elseif action == "relay" and sess.ep_str ~= primary_ep and T.ep_is_cooled_down(sess.ep_str, dst_port) then
-                    -- Endpoint & Port Guard: drop stalled alternate Cloudflare IP/port (never blackhole the primary configured endpoint)
-                    T.ring_push(5, src_port, pay_len, qkind, 3)
-                    T.stat_drop(sess.proto_id)
-                    goto continue_loop
-                end
-
-                if needs_warmup and (not relay_locked or sess.aux_allowed) then
-                    sess.warmup_done = true
-                    hs_no_reply_cnt = hs_no_reply_cnt + 1
-                    if hs_no_reply_cnt >= 4 then
-                        hs_no_reply_cnt = 0
-                        active_proto_id = T.pick_smart_mask(C.MASQUE_TIER1_PROTO_IDS, sess.proto_id)
-                        sess.proto_id = active_proto_id
-                        log_msg("%s [AI HANDSHAKE ESCALATE] 4x no-reply -> Switching to Mask %s",
-                            ts_prefix(), C.format_protocol_label(active_proto_id))
-                    end
-                    T.enter_phase(T.PHASE_WARMUP)
-                    send_relay_warmup(src_ip_ptr, pkt_is_v6, src_port, sess.proto_id, addr_in)
-                    T.enter_phase(T.PHASE_HANDSHAKE)
-                end
-
-                if action == "trigger_migration" then
-                    T.enter_phase(T.PHASE_MIGRATION)
-                    send_direct_lead_in(sess, src_port, addr_in)
-                    local dt = T.now_ms() - sess.start_ms
-                    T.stat_migrated(sess.proto_id, dt, is_primary_mig)
-                    local trig_lbl = mig_reason or (is_primary_mig and "2nd Server Handshake + BiDi 1-RTT" or "Backup 20 Pkts")
-                    T.record("migration_triggered", src_port, sess.proto_id, trig_lbl, dt)
-                    log_msg("%s [MIGRATED -> DIRECT] Client :%d -> %s (%s, %.1fms)",
-                        ts_prefix(), src_port, sess.ep_str, trig_lbl, dt)
-                    if not relay_locked then
-                        relay_locked = true
-                        lock_time_ms = T.now_ms()
-                        rx_at_lock   = T.live.direct_rx_pkts
-                        stall_tx_since_rx = 0
-                        hb_last_ms   = lock_time_ms
-                        hb_last_tx_b = T.live.direct_tx_bytes
-                        hb_last_rx_b = T.live.direct_rx_bytes
-                        T.reset_path_monitor()
-                        active_port = dst_port
-                        T.live.active_endpoint = sess.ep_str
-                        T.ep_mark_migrated(sess.ep_str)
-                        T.enter_phase(T.PHASE_DIRECT_1RTT)
-                        for kp, sp in pairs(sessions) do
-                            if kp ~= src_port then sp.relay_fallback = false end
+                    if needs_warmup then
+                        sess.warmup_done = true
+                        hs_no_reply_cnt = hs_no_reply_cnt + 1
+                        if hs_no_reply_cnt >= 4 then
+                            hs_no_reply_cnt = 0
+                            active_proto_id = T.pick_smart_mask(C.MASQUE_TIER1_PROTO_IDS, sess.proto_id)
+                            sess.proto_id = active_proto_id
+                            log_msg("%s [AI HANDSHAKE ESCALATE] 4x no-reply -> Switching to Mask %s",
+                                ts_prefix(), C.format_protocol_label(active_proto_id))
                         end
-                        log_msg("%s [RELAY LOCKED] 1st session migrated. Press [ENTER] to re-arm...", ts_prefix())
-                        T.record("relay_locked", src_port, sess.proto_id, trig_lbl)
-                        T.flush_json("ai_report.json")
-                        T.print_diagnostic_summary()
+                        T.enter_phase(T.PHASE_WARMUP)
+                        send_relay_warmup(src_ip_ptr, pkt_is_v6, src_port, sess.proto_id, addr_in)
+                        T.enter_phase(T.PHASE_HANDSHAKE)
                     end
-                    wd.WinDivertHelperCalcChecksums(pkt_buf, nbytes, addr_in, 0)
-                    wd.WinDivertSend(handle, pkt_buf, nbytes, send_len, addr_in)
-                elseif action == "direct" then
+                end
+
+                if action == "direct" then
                     wd.WinDivertHelperCalcChecksums(pkt_buf, nbytes, addr_in, 0)
                     wd.WinDivertSend(handle, pkt_buf, nbytes, send_len, addr_in)
                 else
@@ -931,15 +1078,21 @@ local function run_masque_engine(cfg)
                     out_count = out_count + 1
                     T.ring_push(1, src_port, pay_len, qkind, 0)
                     local pspec = C.get_protocol_by_id(sess.proto_id)
-                    if qkind == C.QUIC_LONG_INITIAL and (out_count <= 2 or out_count % 10 == 0) then
-                        log_msg("%s [HANDSHAKE] Client :%d -> Initial (%dB) [%d:%s] -> Relay", ts_prefix(), src_port, pay_len, pspec.id, pspec.key)
-                        T.record("handshake_pkt", src_port, sess.proto_id, string.format("OUT Initial %dB", pay_len))
-                    elseif qkind == C.QUIC_LONG_HANDSHAKE then
-                        log_msg("%s [HANDSHAKE] Client :%d -> Handshake (%dB) [%d:%s] -> Relay", ts_prefix(), src_port, pay_len, pspec.id, pspec.key)
-                        T.record("handshake_pkt", src_port, sess.proto_id, string.format("OUT Handshake %dB", pay_len))
-                    elseif qkind == C.QUIC_SHORT_1RTT and (sess.short_1rtt == 1 or sess.short_1rtt == 10 or sess.short_1rtt == 19) then
-                        log_msg("%s [1-RTT TRANSIT] Client :%d -> Packet %d/20 via Relay", ts_prefix(), src_port, sess.short_1rtt)
-                        T.record("handshake_pkt", src_port, sess.proto_id, string.format("OUT 1-RTT %d/20", sess.short_1rtt))
+                    if is_wg then
+                        if is_init_pkt and (out_count <= 2 or out_count % 10 == 0) then
+                            local cid = C.extract_wg_clientid(pkt_buf, pay_off, pay_len)
+                            log_msg("%s [WG INIT] Client :%d (cid=%s) -> WG Init (%dB) [%d:%s] -> Relay",
+                                ts_prefix(), src_port, cid, pay_len, pspec.id, pspec.key)
+                            T.record("wg_handshake", src_port, sess.proto_id, "OUT WG Init cid=" .. cid)
+                        end
+                    else
+                        if qkind == C.QUIC_LONG_INITIAL and (out_count <= 2 or out_count % 10 == 0) then
+                            log_msg("%s [HANDSHAKE] Client :%d -> Initial (%dB) [%d:%s] -> Relay", ts_prefix(), src_port, pay_len, pspec.id, pspec.key)
+                            T.record("handshake_pkt", src_port, sess.proto_id, string.format("OUT Initial %dB", pay_len))
+                        elseif qkind == C.QUIC_LONG_HANDSHAKE then
+                            log_msg("%s [HANDSHAKE] Client :%d -> Handshake (%dB) [%d:%s] -> Relay", ts_prefix(), src_port, pay_len, pspec.id, pspec.key)
+                            T.record("handshake_pkt", src_port, sess.proto_id, string.format("OUT Handshake %dB", pay_len))
+                        end
                     end
                 end
                 goto continue_loop
@@ -956,7 +1109,7 @@ local function run_masque_engine(cfg)
                 in_count = in_count + 1
                 local sess = sessions[dst_port]
                 -- Silently drop leftover relay packets for losing parallel ports after RELAY LOCKED
-                if relay_locked and (not sess or (not sess.migrated and not sess.aux_allowed and not sess.relay_fallback)) then
+                if relay_locked and (not sess or not sess.migrated) then
                     T.stat_drop(sess and sess.proto_id or active_proto_id)
                     goto continue_loop
                 end
@@ -998,32 +1151,29 @@ local function run_masque_engine(cfg)
                     send_addr = addr_tmp
                 end
 
-                local qcount = C.inspect_all_quic_packets(mod_buf, inspect_off, new_pay_len, quic_kinds, quic_bytes)
-                T.ring_push(2, dst_port, new_pay_len, quic_kinds[1], 0)
-                local hs_count = 0
-                local rtt1_count = 0
-                for qi = 1, qcount do
-                    local k = quic_kinds[qi]
-                    local kname = C.QUIC_KIND_NAMES[k] or "QUIC"
-                    if k == C.QUIC_LONG_INITIAL or k == C.QUIC_LONG_RETRY or k == C.QUIC_LONG_HANDSHAKE then
-                        log_msg("%s [HANDSHAKE] Relay -> Stripped [%s (0x%02x)] -> Client :%d", ts_prefix(), kname, quic_bytes[qi], dst_port)
-                        T.record("quic_coalesced", dst_port, locked_proto, string.format("IN %s (0x%02x)", kname, quic_bytes[qi]))
+                if is_wg then
+                    local wg_kind = C.inspect_wireguard_packet(mod_buf, inspect_off, new_pay_len)
+                    T.ring_push(2, dst_port, new_pay_len, wg_kind, 0)
+                    if wg_kind == C.WG_HANDSHAKE_RESP then
+                        local cid = C.extract_wg_clientid(mod_buf, inspect_off, new_pay_len)
+                        log_msg("%s [WG HANDSHAKE] Relay -> Stripped [WG Resp (%dB, cid=%s)] -> Client :%d",
+                            ts_prefix(), new_pay_len, cid, dst_port)
+                        T.record("wg_handshake", dst_port, locked_proto, "IN WG Resp cid=" .. cid)
+                    elseif wg_kind == C.WG_COOKIE_REPLY then
+                        log_msg("%s [WG COOKIE] Relay -> Stripped [WG Cookie (%dB)] -> Client :%d", ts_prefix(), new_pay_len, dst_port)
+                        T.record("wg_cookie", dst_port, locked_proto, "IN WG Cookie")
                     end
-                    if k == C.QUIC_LONG_HANDSHAKE then hs_count = hs_count + 1 end
-                    if k == C.QUIC_SHORT_1RTT then rtt1_count = rtt1_count + 1 end
-                end
-
-                if sess and hs_count > 0 and (not relay_locked or sess.aux_allowed) and not sess.migrated and not sess.hs_confirmed then
-                    sess.srv_hs = sess.srv_hs + hs_count
-                    if sess.srv_hs >= 2 then
-                        sess.hs_confirmed = true
-                        sess.hs_confirmed_ms = T.now_ms()
-                        sess.post_hs_1rtt = 0
-                        sess.srv_1rtt = 0
-                        log_msg("%s [HS CONFIRMED] Client :%d -> 2nd Server Handshake (BiDi 1-RTT event-driven grace)", ts_prefix(), dst_port)
+                else
+                    local qcount = C.inspect_all_quic_packets(mod_buf, inspect_off, new_pay_len, quic_kinds, quic_bytes)
+                    T.ring_push(2, dst_port, new_pay_len, quic_kinds[1], 0)
+                    for qi = 1, qcount do
+                        local k = quic_kinds[qi]
+                        local kname = C.QUIC_KIND_NAMES[k] or "QUIC"
+                        if k == C.QUIC_LONG_INITIAL or k == C.QUIC_LONG_RETRY or k == C.QUIC_LONG_HANDSHAKE then
+                            log_msg("%s [HANDSHAKE] Relay -> Stripped [%s (0x%02x)] -> Client :%d", ts_prefix(), kname, quic_bytes[qi], dst_port)
+                            T.record("quic_coalesced", dst_port, locked_proto, string.format("IN %s (0x%02x)", kname, quic_bytes[qi]))
+                        end
                     end
-                elseif rtt1_count > 0 and sess and sess.hs_confirmed and not sess.migrated then
-                    sess.srv_1rtt = sess.srv_1rtt + rtt1_count
                 end
 
                 wd.WinDivertHelperCalcChecksums(mod_buf, send_total, send_addr, 0)
@@ -1034,16 +1184,8 @@ local function run_masque_engine(cfg)
                 send_pkt(mod_buf, send_total, send_addr, "inbound_relay")
                 goto continue_loop
             else
-                local is_cf_src
-                if pkt_is_v6 then
-                    is_cf_src = C.is_cloudflare_ip_v6(src_ip_ptr)
-                        or (target_is_v6 and C.bytes_equal(src_ip_ptr, target_ip_bytes, 16))
-                else
-                    is_cf_src = C.is_cloudflare_ip_v4(src_ip_ptr[0], src_ip_ptr[1], src_ip_ptr[2])
-                        or (not target_is_v6 and C.bytes_equal(src_ip_ptr, target_ip_bytes, 4))
-                end
-                if is_cf_src and (C.is_cloudflare_port(src_port) or src_port == cfg.target_port) then
-                    -- Direct 1-RTT inbound from Cloudflare
+                if is_cf_endpoint(src_ip_ptr, src_port, pkt_is_v6, target_is_v6, target_ip_bytes, cfg.target_port, is_wg) then
+                    -- Direct 1-RTT / WG Data inbound from Cloudflare
                     local now_rx = T.now_ms()
                     T.enter_phase(T.PHASE_DIRECT_1RTT)
                     T.live.direct_rx_pkts  = T.live.direct_rx_pkts + 1
@@ -1055,7 +1197,7 @@ local function run_masque_engine(cfg)
                         consecutive_stalls = 0
                     end
                     if T.live.active_endpoint ~= "" then T.ep_mark_rx(T.live.active_endpoint, src_port) end
-                    T.ring_push(4, dst_port, pay_len, C.QUIC_SHORT_1RTT, 1, now_rx)
+                    T.ring_push(4, dst_port, pay_len, is_wg and C.WG_TRANSPORT_DATA or C.QUIC_SHORT_1RTT, 1, now_rx)
                     wd.WinDivertSend(handle, pkt_buf, nbytes, send_len, addr_in)
                     goto continue_loop
                 end
@@ -1067,10 +1209,12 @@ local function run_masque_engine(cfg)
     end
 
     ffi.C.SetConsoleMode(hStdin, old_mode[0])
+    stop_warp_watcher(warp_watcher)
     wd.WinDivertShutdown(handle, 3)
     wd.WinDivertClose(handle)
     T.flush_json("ai_report.json")
-    log_msg("[*] Unified AI RCA saved to ai_report.json + wme_session.log. MASQUE engine shut down cleanly.")
+    log_msg("[*] Unified AI RCA saved to ai_report.json + wme_session.log. %s engine shut down cleanly.",
+        is_wg and "WireGuard" or "MASQUE")
     T.close_session_log()
 end
 
@@ -1114,27 +1258,59 @@ local function exec_warp_cli(warp_bin, args)
     return ok == true or ok == 0, out
 end
 
-local function configure_official_warp(relay_ip, target_ip, target_port, warp_mode)
+local function ensure_relay_excluded(warp_bin, relay_ip)
+    if not warp_bin or not relay_ip or relay_ip == "" then return end
+    local bare_ip = relay_ip:gsub("^%[", ""):gsub("%]$", ""):match("^([^/]+)")
+    if not bare_ip or bare_ip == "" then return end
+    local relay_is_v6 = C.is_ipv6_str(bare_ip)
+    local expected = bare_ip .. (relay_is_v6 and "/128" or "/32")
+    local _, ip_list = exec_warp_cli(warp_bin, "tunnel ip list")
+    local already = false
+    if ip_list then
+        for line in ip_list:gmatch("[^\r\n]+") do
+            local route = line:match("^%s*([^%s]+)")
+            if route == expected then
+                already = true
+                break
+            end
+        end
+    end
+    if already then
+        print(string.format("  [OK] Relay IP %s already in WARP Split Tunnel Exclude list", expected))
+        T.record("warp_cli_exclude", 0, 0, expected .. " already excluded")
+    else
+        local ok_add, out_add = exec_warp_cli(warp_bin, "tunnel ip add " .. bare_ip)
+        print(string.format("  [%s] Exclude Relay IP %s (warp-cli tunnel ip add %s)%s",
+            ok_add and "OK" or "WARN", expected, bare_ip, (not ok_add and out_add ~= "") and (" (" .. out_add .. ")") or ""))
+        T.record("warp_cli_exclude", 0, 0, bare_ip .. " add -> " .. (ok_add and "OK" or out_add))
+    end
+end
+
+local function configure_official_warp(relay_ip, target_ip, target_port, warp_mode, engine_mode, tunnel_mtu)
     local warp_bin = find_warp_cli()
     if not warp_bin then
         print("[WARN] warp-cli.exe not found in C:\\Program Files\\Cloudflare\\Cloudflare WARP\\ or PATH.")
         return false, nil
     end
 
-    local relay_is_v6  = C.is_ipv6_str(relay_ip)
+    local is_wg        = (engine_mode == "wireguard")
     local target_is_v6 = C.is_ipv6_str(target_ip)
     local target_ep    = C.format_endpoint(target_ip, target_port, target_is_v6)
+    local eff_mtu      = math.max(1280, math.min(1380, tonumber(tunnel_mtu) or 1280))
 
     print(string.format("\n[*] Configuring Official Cloudflare WARP (%s)...", warp_bin))
     local steps = {
         { args = "disconnect",                                           label = "Disconnect active session" },
         { args = "mode " .. warp_mode,                                   label = "Set WARP mode -> " .. warp_mode },
-        { args = "tunnel protocol set MASQUE",                           label = "Set tunnel protocol -> MASQUE" },
-        { args = "tunnel masque-options set h3-only",                    label = "Set MASQUE HTTP/3 -> h3-only" },
-        { args = "tunnel endpoint set " .. target_ep,                    label = "Set endpoint -> " .. target_ep },
-        { args = "debug connectivity-check disable",                     label = "Disable connectivity-check" },
-        { args = "debug high-timeouts enable",                           label = "Enable high-timeouts profile" },
     }
+    if is_wg then
+        steps[#steps + 1] = { args = "tunnel protocol set WireGuard",    label = "Set tunnel protocol -> WireGuard" }
+    else
+        steps[#steps + 1] = { args = "tunnel protocol set MASQUE",       label = "Set tunnel protocol -> MASQUE" }
+        steps[#steps + 1] = { args = "tunnel masque-options set h3-only",label = "Set MASQUE HTTP/3 -> h3-only" }
+    end
+    steps[#steps + 1] = { args = "tunnel endpoint set " .. target_ep,    label = "Set endpoint -> " .. target_ep }
+    steps[#steps + 1] = { args = "tunnel mtu set " .. eff_mtu,           label = string.format("Set Tunnel MTU -> %d (PMTUD disabled)", eff_mtu) }
 
     for _, st in ipairs(steps) do
         local ok, out = exec_warp_cli(warp_bin, st.args)
@@ -1143,92 +1319,78 @@ local function configure_official_warp(relay_ip, target_ip, target_port, warp_mo
         T.record("warp_cli_step", 0, 0, st.label .. " -> " .. status)
     end
 
-    -- Critical for Full Tunnel (mode warp): WARP's WFP catch-all Deny firewall blocks the Relay IP unless excluded!
-    local _, ip_list = exec_warp_cli(warp_bin, "tunnel ip list")
-    local cidr_suffix = relay_is_v6 and "/128" or "/32"
-    if ip_list and (ip_list:find(relay_ip .. cidr_suffix, 1, true) or ip_list:find(relay_ip, 1, true)) then
-        print(string.format("  [OK] Relay IP %s already in WARP Split Tunnel Exclude list", relay_ip))
-        T.record("warp_cli_exclude", 0, 0, relay_ip .. " already excluded")
-    else
-        local ok_add, out_add = exec_warp_cli(warp_bin, "tunnel ip add " .. relay_ip)
-        print(string.format("  [%s] Exclude Relay IP %s from WARP WFP firewall (warp-cli tunnel ip add)%s",
-            ok_add and "OK" or "WARN", relay_ip, (not ok_add and out_add ~= "") and (" (" .. out_add .. ")") or ""))
-        T.record("warp_cli_exclude", 0, 0, relay_ip .. " add -> " .. (ok_add and "OK" or out_add))
-    end
-
+    ensure_relay_excluded(warp_bin, relay_ip)
     return true, warp_bin
 end
 
 local function main()
     print("=========================================================================")
-    print("  Warp Migration Engine - QUIC / MASQUE Edition (LuaJIT 2.1 + FFI)")
+    print("  Warp Migration Engine - MASQUE & WireGuard Edition (LuaJIT 2.1 + FFI)")
     print("=========================================================================")
 
     local saved = load_config()
     local is_saved = (saved.relay_ip ~= nil and saved.warp_configured == true)
+    local saved_engine = saved.engine_mode or "masque"
 
     if is_saved then
         local r_ep = C.format_endpoint(saved.relay_ip, saved.relay_port or 2632, C.is_ipv6_str(saved.relay_ip))
-        local t_ip = saved.target_ip or "162.159.198.2"
-        local t_ep = C.format_endpoint(t_ip, saved.target_port or 8095, C.is_ipv6_str(t_ip))
-        print(string.format("  Saved Profile  : Relay %s | Target %s | WARP: %s",
-            r_ep, t_ep, saved.warp_mode or "warp"))
+        local def_t = (saved_engine == "wireguard") and C.WG_DEFAULT_IP or C.WARP_DEFAULT_IP
+        local def_p = (saved_engine == "wireguard") and C.WG_DEFAULT_PORT or C.WARP_DEFAULT_PORT
+        local t_ip = saved.target_ip or def_t
+        local t_ep = C.format_endpoint(t_ip, saved.target_port or def_p, C.is_ipv6_str(t_ip))
+        print(string.format("  Saved Profile  : Engine=%s | Relay %s | Target %s | MTU=%d | WARP: %s",
+            saved_engine:upper(), r_ep, t_ep, saved.tunnel_mtu or 1280, saved.warp_mode or "warp"))
     end
 
     print_all_protocols()
     local def_p = saved.proto_id or 7
     local p_prompt = is_saved
-        and string.format("\nSelect Protocol [0..17, r=Reconfigure, Enter for %d (%s)]: ", def_p, def_p == 0 and "auto" or C.get_protocol_by_id(def_p).key)
+        and string.format("\nSelect Protocol [0..17, f=Fast-Start saved, Enter for %d (%s)]: ", def_p, def_p == 0 and "auto" or C.get_protocol_by_id(def_p).key)
         or  string.format("\nSelect Protocol [0..17, Enter for %d (%s)]: ", def_p, def_p == 0 and "auto" or C.get_protocol_by_id(def_p).key)
     local raw_p = prompt(p_prompt)
 
-    local force_reconfig = (raw_p:lower() == "r")
+    local fast_start = (is_saved and raw_p:lower() == "f")
     local proto_id = tonumber(raw_p)
     if not proto_id or proto_id < 0 or proto_id > 17 then proto_id = def_p end
 
-    if is_saved and not force_reconfig then
-        if proto_id ~= saved.proto_id then
-            saved.proto_id = proto_id
-            save_config({
-                relay_ip          = saved.relay_ip,
-                relay_port        = saved.relay_port or 2632,
-                target_ip         = saved.target_ip or "162.159.198.2",
-                target_port       = saved.target_port or 8095,
-                proto_id          = proto_id,
-                warp_mode         = saved.warp_mode or "warp",
-                warp_configured   = true,
-                warp_auto_connect = saved.warp_auto_connect,
-            })
-        end
-        run_masque_engine({
+    if fast_start then
+        local t_ip   = saved.target_ip or ((saved_engine == "wireguard") and C.WG_DEFAULT_IP or C.WARP_DEFAULT_IP)
+        local t_port = saved.target_port or ((saved_engine == "wireguard") and C.WG_DEFAULT_PORT or C.WARP_DEFAULT_PORT)
+        local warp_ok, warp_bin = configure_official_warp(saved.relay_ip, t_ip, t_port, saved.warp_mode or "warp", saved_engine, saved.tunnel_mtu or 1280)
+        if not warp_ok then return end
+        run_engine({
+            engine_mode       = saved_engine,
             proto_id          = proto_id,
-            target_ip         = saved.target_ip or "162.159.198.2",
-            target_port       = saved.target_port or 8095,
+            target_ip         = t_ip,
+            target_port       = t_port,
             relay_ip          = saved.relay_ip,
             relay_port        = saved.relay_port or 2632,
             warp_auto_setup   = true,
             warp_mode         = saved.warp_mode or "warp",
-            warp_cli_bin      = find_warp_cli(),
+            warp_cli_bin      = warp_bin,
             warp_auto_connect = saved.warp_auto_connect,
             zero_csum         = false,
         })
         return
     end
 
-    if force_reconfig then
-        print_all_protocols()
-        local p2 = prompt(string.format("\nSelect Protocol [0..17, Enter for %d (%s)]: ", def_p, def_p == 0 and "auto" or C.get_protocol_by_id(def_p).key))
-        local p2_num = tonumber(p2)
-        if p2_num and p2_num >= 0 and p2_num <= 17 then proto_id = p2_num end
-    end
+    print("\n  Select Tunnel Engine:")
+    print("    [1] QUIC / MASQUE (HTTP/3 — Connected-Driven + AI Grace 1-5s)")
+    print("    [2] WireGuard     (Noise_IKpsk2 — Connected-Driven + AI Grace 1-5s)")
+    local def_eng_num = (saved_engine == "wireguard") and "2" or "1"
+    local eng_ans = prompt(string.format("Select Engine [1 or 2, Enter for %s]: ", def_eng_num))
+    local engine_mode = (eng_ans == "2" or (eng_ans == "" and def_eng_num == "2")) and "wireguard" or "masque"
 
-    local relay_ip, relay_port = saved.relay_ip, saved.relay_port or 2632
+    local pspec_sel = C.get_protocol_by_id(proto_id == 0 and 7 or proto_id)
+    local suggested_port = pspec_sel.default_port or 2632
+    local relay_ip, relay_port = saved.relay_ip, saved.relay_port or suggested_port
     local ans
     if relay_ip then
         local r_disp = C.format_endpoint(relay_ip, relay_port, C.is_ipv6_str(relay_ip))
-        ans = prompt(string.format("\nUse saved Relay Server [%s]? (Enter to keep, or IP:PORT / [IPv6]:PORT): ", r_disp))
+        ans = prompt(string.format("\nUse saved Relay Server [%s]? (Enter to keep, or IP:PORT / [IPv6]:PORT; suggested %s port: %d): ",
+            r_disp, pspec_sel.key, suggested_port))
     else
-        ans = prompt("\nEnter Relay Server [IP:PORT or [IPv6]:PORT, e.g. 198.51.100.1:4678]: ")
+        ans = prompt(string.format("\nEnter Relay Server [IP:PORT or [IPv6]:PORT, e.g. 198.51.100.1:%d]: ", suggested_port))
     end
     if ans ~= "" then
         local ip, p = C.parse_endpoint_str(ans, relay_port)
@@ -1236,9 +1398,13 @@ local function main()
     end
     if not relay_ip or relay_ip == "" then print("[!] Relay IP required."); return end
 
-    local def_t_ip   = saved.target_ip or "162.159.198.2"
-    local def_t_port = saved.target_port or 8095
-    local t_disp     = C.format_endpoint(def_t_ip, def_t_port, C.is_ipv6_str(def_t_ip))
+    local def_t_ip   = (engine_mode == "wireguard") and (saved.wg_target_ip or C.WG_DEFAULT_IP) or (saved.masque_target_ip or C.WARP_DEFAULT_IP)
+    local def_t_port = (engine_mode == "wireguard") and (saved.wg_target_port or C.WG_DEFAULT_PORT) or (saved.masque_target_port or C.WARP_DEFAULT_PORT)
+    if saved.target_ip and saved_engine == engine_mode then
+        def_t_ip   = saved.target_ip
+        def_t_port = saved.target_port or def_t_port
+    end
+    local t_disp = C.format_endpoint(def_t_ip, def_t_port, C.is_ipv6_str(def_t_ip))
     local t_ans = prompt(string.format("WARP Target Endpoint [%s]? (Enter to keep, or IP:PORT / [IPv6]:PORT): ", t_disp))
     local target_ip, target_port = def_t_ip, def_t_port
     if t_ans ~= "" then
@@ -1246,36 +1412,52 @@ local function main()
         if tip then target_ip = tip; target_port = tp else print("[!] Invalid Target IP:PORT, keeping default.") end
     end
 
-    local warp_auto = false
-    local warp_mode = "manual"
-    local warp_bin = nil
-    local warp_auto_connect = false
+    local masque_t_ip   = (engine_mode == "masque")    and target_ip   or (saved.masque_target_ip   or C.WARP_DEFAULT_IP)
+    local masque_t_port = (engine_mode == "masque")    and target_port or (saved.masque_target_port or C.WARP_DEFAULT_PORT)
+    local wg_t_ip       = (engine_mode == "wireguard") and target_ip   or (saved.wg_target_ip       or C.WG_DEFAULT_IP)
+    local wg_t_port     = (engine_mode == "wireguard") and target_port or (saved.wg_target_port     or C.WG_DEFAULT_PORT)
 
-    local use_official = prompt("\nUsing Official Cloudflare WARP client? Auto-configure it now? [Y/n]: "):lower()
-    if use_official == "" or use_official == "y" or use_official == "yes" then
-        print("  [1] Full Tunnel (warp) [Recommended — routes all Windows traffic]")
-        print("  [2] Local SOCKS5 Proxy (proxy on 127.0.0.1:40000)")
-        local wm = prompt("Select Official WARP Mode [1 or 2, Default 1]: ")
-        warp_mode = (wm == "2") and "proxy" or "warp"
-        warp_auto, warp_bin = configure_official_warp(relay_ip, target_ip, target_port, warp_mode)
-        if warp_auto then
-            local ac = prompt("Auto-connect Cloudflare WARP right after engine starts? [Y/n]: "):lower()
-            warp_auto_connect = (ac == "" or ac == "y" or ac == "yes")
-        end
+    local def_mtu = saved.tunnel_mtu or 1280
+    local mtu_ans = prompt(string.format("Tunnel MTU [1280..1380, Enter for %d (disables PMTUD)]: ", def_mtu))
+    local tunnel_mtu = tonumber(mtu_ans) or def_mtu
+    if tunnel_mtu < 1280 then tunnel_mtu = 1280 elseif tunnel_mtu > 1380 then tunnel_mtu = 1380 end
+
+    local warp_bin = find_warp_cli()
+    if not warp_bin then
+        print("[!] Official Cloudflare WARP CLI (warp-cli.exe) not found. Install Cloudflare WARP first.")
+        return
+    end
+    print("  [1] Full Tunnel (warp) [Recommended — routes all Windows traffic]")
+    print("  [2] Local SOCKS5 Proxy (proxy on 127.0.0.1:40000)")
+    local def_wm = (saved.warp_mode == "proxy") and "2" or "1"
+    local wm = prompt(string.format("\nSelect Official WARP Mode [1 or 2, Enter for %s]: ", def_wm))
+    local warp_mode = (wm == "2" or (wm == "" and def_wm == "2")) and "proxy" or "warp"
+    local warp_auto = configure_official_warp(relay_ip, target_ip, target_port, warp_mode, engine_mode, tunnel_mtu)
+    local warp_auto_connect = false
+    if warp_auto then
+        local ac = prompt("Auto-connect Cloudflare WARP right after engine starts? [Y/n]: "):lower()
+        warp_auto_connect = (ac == "" or ac == "y" or ac == "yes")
     end
 
     save_config({
-        relay_ip          = relay_ip,
-        relay_port        = relay_port,
-        target_ip         = target_ip,
-        target_port       = target_port,
-        proto_id          = proto_id,
-        warp_mode         = warp_mode,
-        warp_configured   = warp_auto,
-        warp_auto_connect = warp_auto_connect,
+        engine_mode        = engine_mode,
+        relay_ip           = relay_ip,
+        relay_port         = relay_port,
+        target_ip          = target_ip,
+        target_port        = target_port,
+        masque_target_ip   = masque_t_ip,
+        masque_target_port = masque_t_port,
+        wg_target_ip       = wg_t_ip,
+        wg_target_port     = wg_t_port,
+        proto_id           = proto_id,
+        tunnel_mtu         = tunnel_mtu,
+        warp_mode          = warp_mode,
+        warp_configured    = warp_auto,
+        warp_auto_connect  = warp_auto_connect,
     })
 
-    run_masque_engine({
+    run_engine({
+        engine_mode       = engine_mode,
         proto_id          = proto_id,
         target_ip         = target_ip,
         target_port       = target_port,

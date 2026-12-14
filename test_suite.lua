@@ -50,6 +50,21 @@ local qcnt = C.inspect_all_quic_packets(qbuf, 0, 70, kinds, fbytes)
 assert(qcnt == 2 and kinds[1] == C.QUIC_LONG_INITIAL and kinds[2] == C.QUIC_LONG_HANDSHAKE, "Coalesced QUIC failed")
 print("[PASS] Coalesced QUIC Dissection (Initial + Handshake)")
 
+-- 3b. Verify WireGuard & Cloudflare WARP clientid Packet Dissection
+local wg_init = ffi.new("uint8_t[149]")
+wg_init[0] = 1; wg_init[1] = 0xab; wg_init[2] = 0xcd; wg_init[3] = 0xef
+assert(C.inspect_wireguard_packet(wg_init, 0, 148) == C.WG_HANDSHAKE_INIT, "WG Init 148B failed")
+assert(C.inspect_wireguard_packet(wg_init, 0, 149) == C.WG_HANDSHAKE_INIT, "WG Init 149B failed")
+assert(C.extract_wg_clientid(wg_init, 0, 148) == "abcdef", "WG clientid extract failed")
+local wg_resp = ffi.new("uint8_t[92]"); wg_resp[0] = 2
+assert(C.inspect_wireguard_packet(wg_resp, 0, 92) == C.WG_HANDSHAKE_RESP, "WG Resp 92B failed")
+local wg_cook = ffi.new("uint8_t[64]"); wg_cook[0] = 3
+assert(C.inspect_wireguard_packet(wg_cook, 0, 64) == C.WG_COOKIE_REPLY, "WG Cookie 64B failed")
+local wg_data = ffi.new("uint8_t[32]"); wg_data[0] = 4
+assert(C.inspect_wireguard_packet(wg_data, 0, 32) == C.WG_TRANSPORT_DATA, "WG Data 32B failed")
+assert(C.is_cloudflare_wg_port(2408) == true and C.is_cloudflare_wg_port(500) == true, "WG port check failed")
+print("[PASS] WireGuard & Cloudflare WARP clientid Dissection")
+
 -- 4. Verify all 17 Camouflage Protocols (Outbound, Inbound, Lead-In)
 local hdr = ffi.new("uint8_t[8]")
 local lbuf = ffi.new("uint8_t[1500]")
@@ -195,6 +210,15 @@ end
 local is_thr, thr_streak = T.is_path_throttled()
 assert(is_thr == true and thr_streak >= 10, "Choked download path must trigger throttling detector")
 T.reset_path_monitor()
+-- Verify AI Adaptive Grace (1.0s - 5.0s) & brain_state.json persistence
+assert(T.get_adaptive_grace_ms("[2606:4700:d1::bc72:6085]:1070", "wireguard") == 1000, "WG default grace should be 1000ms")
+assert(T.get_adaptive_grace_ms("[2606:4700:103::2]:8443", "masque") == 3500, "MASQUE default grace should be 3500ms")
+assert(T.report_grace_outcome("[2606:4700:103::2]:8443", "masque", true) == 3000, "MASQUE grace should tune down to 3000ms")
+assert(T.report_grace_outcome("[2606:4700:103::2]:8443", "masque", false) == 4000, "MASQUE grace should tune up to 4000ms on stall")
+T.save_mask_memory()
+T.load_mask_memory()
+assert(T.get_adaptive_grace_ms("[2606:4700:103::2]:8443", "masque") == 4000, "Adaptive grace must persist in brain_state.json")
+os.remove("brain_state.json")
 T.init_session_log("test_session.log")
 T.session_meta.engine_mode = "masque"
 T.session_meta.warp_auto_setup = true

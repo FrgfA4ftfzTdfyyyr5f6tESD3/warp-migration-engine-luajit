@@ -114,28 +114,20 @@ local function create_udp_socket(is_v6, port)
 end
 
 local function main()
-    local port = tonumber(arg[1]) or 2632
+    local ports = {}
+    for i = 1, #arg do
+        local p = tonumber(arg[i])
+        if p and p >= 1 and p <= 65535 then ports[#ports + 1] = p end
+    end
+    if #ports == 0 then ports[1] = 2632 end
+
     print("=========================================================================")
-    print("  masque-relay (LuaJIT 2.1 + FFI Epoll Dual-Stack Relay)")
+    print("  wme-relay (LuaJIT 2.1 + FFI Epoll Dual-Stack QUIC & WireGuard Relay)")
     print("=========================================================================")
-    print(string.format("  Listen Port  : %d (IPv4 + IPv6 Dual-Stack)", port))
+    print(string.format("  Listen Ports : %s (IPv4 + IPv6 Dual-Stack)", table.concat(ports, ", ")))
     print(string.format("  Session TTL  : %d seconds inactivity auto-purge", SESSION_TIMEOUT_SECS))
     print("  Privacy      : Zero disk logging, zero payload inspection")
     print("=========================================================================")
-
-    local listen_v4 = create_udp_socket(false, port)
-    if listen_v4 < 0 then
-        io.stderr:write(string.format("[ERROR] Failed to bind IPv4 0.0.0.0:%d\n", port))
-        os.exit(1)
-    end
-    print(string.format("  [IPv4] Listening on 0.0.0.0:%d", port))
-
-    local listen_v6 = create_udp_socket(true, port)
-    if listen_v6 >= 0 then
-        print(string.format("  [IPv6] Listening on [::]:%d", port))
-    else
-        print("  [IPv6 WARN] IPv6 unavailable (IPv4 only)")
-    end
 
     local epfd = ffi.C.epoll_create1(0)
     if epfd < 0 then
@@ -143,11 +135,28 @@ local function main()
         os.exit(1)
     end
     local ev = ffi.new("struct epoll_event")
-    ev.events = EPOLLIN; ev.data.fd = listen_v4
-    ffi.C.epoll_ctl(epfd, EPOLL_CTL_ADD, listen_v4, ev)
-    if listen_v6 >= 0 then
-        ev.data.fd = listen_v6
-        ffi.C.epoll_ctl(epfd, EPOLL_CTL_ADD, listen_v6, ev)
+    local listen_fds = {} -- fd -> "v4" | "v6"
+
+    for _, port in ipairs(ports) do
+        local lv4 = create_udp_socket(false, port)
+        if lv4 < 0 then
+            io.stderr:write(string.format("[ERROR] Failed to bind IPv4 0.0.0.0:%d\n", port))
+            os.exit(1)
+        end
+        listen_fds[lv4] = "v4"
+        ev.events = EPOLLIN; ev.data.fd = lv4
+        ffi.C.epoll_ctl(epfd, EPOLL_CTL_ADD, lv4, ev)
+        print(string.format("  [IPv4] Listening on 0.0.0.0:%d", port))
+
+        local lv6 = create_udp_socket(true, port)
+        if lv6 >= 0 then
+            listen_fds[lv6] = "v6"
+            ev.data.fd = lv6
+            ffi.C.epoll_ctl(epfd, EPOLL_CTL_ADD, lv6, ev)
+            print(string.format("  [IPv6] Listening on [::]:%d", port))
+        else
+            print(string.format("  [IPv6 WARN] IPv6 unavailable on port %d (IPv4 only)", port))
+        end
     end
 
     -- Preallocated Zero-Allocation Hot-Path Buffers
@@ -197,7 +206,7 @@ local function main()
         return false
     end
 
-    local function register_session(client_key, addr_ptr, addr_sz, is_v6, proto_id)
+    local function register_session(client_key, addr_ptr, addr_sz, lfd, proto_id)
         if session_count >= MAX_SESSIONS then
             evict_oldest_session()
         end
@@ -216,7 +225,7 @@ local function main()
             key = client_key,
             client_addr = ffi.cast("const struct sockaddr*", client_addr_copy),
             client_addr_len = addr_sz,
-            listen_fd = is_v6 and listen_v6 or listen_v4,
+            listen_fd = lfd,
             up_v4 = up_v4,
             up_v6 = -1, -- lazy-created on demand for IPv6 upstream targets
             proto_id = proto_id,
@@ -266,7 +275,8 @@ local function main()
 
         for i = 0, nfds - 1 do
             local fd = events[i].data.fd
-            if fd == listen_v4 or fd == listen_v6 then
+            local lfam = listen_fds[fd]
+            if lfam then
                 while true do
                     ffi.fill(src_storage, ffi.sizeof("struct sockaddr_in6"), 0)
                     src_len[0] = ffi.sizeof("struct sockaddr_in6")
@@ -283,8 +293,8 @@ local function main()
                         if v6_ok and not v4_ok then
                             is_t6 = true
                         elseif v6_ok and v4_ok then
-                            local v4_cf = C.is_cloudflare_ip_v4(rx_buf[8], rx_buf[9], rx_buf[10]) and C.is_cloudflare_port(p4)
-                            local v6_cf = C.is_cloudflare_ip_v6(rx_buf + 8) or C.is_cloudflare_port(p6)
+                            local v4_cf = C.is_cloudflare_ip_v4(rx_buf[8], rx_buf[9], rx_buf[10]) and (C.is_cloudflare_port(p4) or C.is_cloudflare_wg_port(p4))
+                            local v6_cf = C.is_cloudflare_ip_v6(rx_buf + 8) or C.is_cloudflare_port(p6) or C.is_cloudflare_wg_port(p6)
                             is_t6 = (not v4_cf) and v6_cf
                         end
 
@@ -298,14 +308,14 @@ local function main()
                             end
 
                             if valid_target then
-                                if fd == listen_v6 then
+                                if lfam == "v6" then
                                     src_storage.sin6_flowinfo = 0
                                     src_storage.sin6_scope_id = 0
                                 end
-                                local ckey = ffi.string(src_storage, src_len[0])
+                                local ckey = tostring(fd) .. ":" .. ffi.string(src_storage, src_len[0])
                                 local sess = sessions[ckey]
                                 if not sess then
-                                    sess = register_session(ckey, src_storage, src_len[0], (fd == listen_v6), proto_id)
+                                    sess = register_session(ckey, src_storage, src_len[0], fd, proto_id)
                                 end
                                 if sess then
                                     sess.proto_id = proto_id
@@ -326,7 +336,7 @@ local function main()
                                         local pinfo = C.get_protocol_by_id(proto_id)
                                         print(string.format("[RELAY] Out #%d | Active=%d | Proto [%d:%s] (%s->%s) -> %dB",
                                             pkt_count, session_count, pinfo.id, pinfo.key,
-                                            (fd == listen_v6) and "v6" or "v4", is_t6 and "v6" or "v4", pay_len))
+                                            lfam, is_t6 and "v6" or "v4", pay_len))
                                         io.flush()
                                     end
                                 end

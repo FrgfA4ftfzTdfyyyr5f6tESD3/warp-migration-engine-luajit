@@ -391,6 +391,33 @@ local function ensure_ep(ep)
     return endpoint_stats[ep]
 end
 
+local adaptive_grace = {} -- key: "engine|ep" -> grace_ms in [1000, 5000]
+
+function M.get_adaptive_grace_ms(ep, engine_mode)
+    local em = engine_mode or "masque"
+    local k = em .. "|" .. (ep or "")
+    local g = adaptive_grace[k]
+    if not g then
+        g = (em == "wireguard") and 1000 or 3500
+        adaptive_grace[k] = g
+    end
+    if g < 1000 then g = 1000 elseif g > 5000 then g = 5000 end
+    return g
+end
+
+function M.report_grace_outcome(ep, engine_mode, ok_rx)
+    local em = engine_mode or "masque"
+    local k = em .. "|" .. (ep or "")
+    local g = M.get_adaptive_grace_ms(ep, em)
+    if ok_rx then
+        g = math.max(1000, g - 500)
+    else
+        g = math.min(5000, g + 1000)
+    end
+    adaptive_grace[k] = g
+    return g
+end
+
 function M.ep_mark_migrated(ep)
     if ep and ep ~= "" then ensure_ep(ep).migrations = ensure_ep(ep).migrations + 1 end
 end
@@ -486,7 +513,7 @@ M.session_meta = {
     target_endpoint = "",
     warp_auto_setup = false,
     warp_mode       = "manual",
-    migration_rule  = "BiDi-1RTT (30rx+45tx >=6.5s) / 8.5s Cap",
+    migration_rule  = "Official WARP Connected-Driven (Initial via Relay, Rekeys Direct)",
 }
 
 local log_file = nil
@@ -536,6 +563,29 @@ end
 
 local BRAIN_FILE = "brain_state.json"
 
+local function json_escape(str)
+    return (tostring(str):gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'))
+end
+
+local error_log = {}
+local ERROR_LOG_MAX = 50
+
+function M.record_error(source, msg)
+    if #error_log >= ERROR_LOG_MAX then
+        table.remove(error_log, 1)
+    end
+    error_log[#error_log + 1] = {
+        t_ms   = M.now_ms() - start_ms,
+        source = tostring(source or "engine"),
+        msg    = tostring(msg or "unknown"),
+    }
+    M.record("error", 0, 0, tostring(source or "engine") .. ": " .. tostring(msg or "unknown"))
+end
+
+function M.get_error_log()
+    return error_log
+end
+
 function M.load_mask_memory()
     local f = io.open(BRAIN_FILE, "r")
     if not f then return end
@@ -552,6 +602,12 @@ function M.load_mask_memory()
         s.reward_sum = tonumber(rew_s) or 0.0
         total_bandit_pulls = total_bandit_pulls + s.pulls
     end
+    for gkey, gms in content:gmatch('"grace_([^"]+)"%s*:%s*(%d+)') do
+        local ms = tonumber(gms)
+        if ms and ms >= 1000 and ms <= 5000 then
+            adaptive_grace[gkey] = ms
+        end
+    end
 end
 
 function M.save_mask_memory()
@@ -566,6 +622,11 @@ function M.save_mask_memory()
             '  "%d": {"migrated": %d, "sum_ms": %.2f, "stalls": %d, "pulls": %.3f, "reward_sum": %.4f}',
             pid, s.migrated, s.sum_ms, s.stalls, s.pulls, s.reward_sum
         ))
+    end
+    for gkey, gms in pairs(adaptive_grace) do
+        if not first then f:write(",\n") end
+        first = false
+        f:write(string.format('  "grace_%s": %d', json_escape(gkey), math.floor(gms)))
     end
     f:write("\n}\n")
     f:close()
@@ -839,7 +900,7 @@ function M.generate_upgrade_blueprint()
     if M.jit_stats.traces_aborted > 15 then
         bp[#bp + 1] = {
             target_file     = "client.lua",
-            target_func     = "run_masque_engine",
+            target_func     = "run_engine",
             observed_cause  = string.format("LuaJIT aborted %d traces (last: %s)", M.jit_stats.traces_aborted, M.jit_stats.last_abort_why),
             proposed_change = "Isolate cold string formatting from hot packet loop to reduce trace aborts.",
         }
@@ -857,7 +918,7 @@ function M.generate_upgrade_blueprint()
     if total_back > 0 then
         bp[#bp + 1] = {
             target_file     = "client.lua",
-            target_func     = "run_masque_engine (inbound)",
+            target_func     = "run_engine (inbound)",
             observed_cause  = string.format("Backup 20-packet trigger fired %dx instead of Primary 2nd Handshake", total_back),
             proposed_change = "Inspect coalesced Server Handshake frames in ring_buffer to tune primary trigger.",
         }
@@ -976,6 +1037,10 @@ function M.print_diagnostic_summary()
             lines[#lines + 1] = "  ! " .. a.anomalies[i]
         end
     end
+    if #error_log > 0 then
+        lines[#lines + 1] = string.format("  Captured Errors  : %d (latest: [%s] %s)",
+            #error_log, error_log[#error_log].source, error_log[#error_log].msg)
+    end
     local bp = M.generate_upgrade_blueprint()
     if bp[1] and bp[1].target_file ~= "none" then
         lines[#lines + 1] = string.format("  Upgrade Hint     : [%s:%s] %s", bp[1].target_file, bp[1].target_func, bp[1].proposed_change)
@@ -983,10 +1048,6 @@ function M.print_diagnostic_summary()
     lines[#lines + 1] = "----------------------------------------------------------------"
     local block = table.concat(lines, "\n")
     M.log_line(block)
-end
-
-local function json_escape(str)
-    return (str:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'))
 end
 
 function M.flush_json(filepath, skip_brain_save)
@@ -1018,6 +1079,10 @@ function M.flush_json(filepath, skip_brain_save)
     f:write("  },\n")
 
     f:write('  "autonomous_upgrade_blueprint": [\n')
+    if #error_log > 0 then
+        lines[#lines + 1] = string.format("  Captured Errors  : %d (latest: [%s] %s)",
+            #error_log, error_log[#error_log].source, error_log[#error_log].msg)
+    end
     local bp = M.generate_upgrade_blueprint()
     for i = 1, #bp do
         local item = bp[i]
@@ -1068,6 +1133,15 @@ function M.flush_json(filepath, skip_brain_save)
         f:write(string.format('"%s"%s', json_escape(audit.anomalies[i]), i < #audit.anomalies and ", " or ""))
     end
     f:write("]\n  },\n")
+
+    f:write('  "errors": [\n')
+    for i = 1, #error_log do
+        local e = error_log[i]
+        local comma = (i < #error_log) and "," or ""
+        f:write(string.format('    {"t_ms": %.2f, "source": "%s", "msg": "%s"}%s\n',
+            e.t_ms, json_escape(e.source), json_escape(e.msg), comma))
+    end
+    f:write("  ],\n")
 
     f:write('  "proto_stats": {\n')
     local first_p = true

@@ -1,7 +1,7 @@
 # ⚡ Warp Migration Engine — LuaJIT 2.1 + FFI Edition
 
 **High-Performance Layer 3 Kernel Handshake Migration Engine for Cloudflare WARP**  
-Zero-compilation, zero-allocation hot-path QUIC / MASQUE engine written in **LuaJIT 2.1 + FFI**, enhanced with **Official Cloudflare WARP Auto-Configuration**, **Event-Driven Bidirectional `1-RTT` Migration**, and a **Dual-Perspective Self-Learning AI Brain**.
+Zero-compilation, zero-allocation hot-path **QUIC / MASQUE** & **WireGuard** engine written in **LuaJIT 2.1 + FFI**, enhanced with **Official Cloudflare WARP Auto-Configuration**, **Status-Driven (`warp-cli --listen --json status`) Migration with AI-Adaptive Grace (`1.0s`–`5.0s`)**, and a **Dual-Perspective Self-Learning AI Brain**.
 
 ---
 
@@ -9,12 +9,12 @@ Zero-compilation, zero-allocation hot-path QUIC / MASQUE engine written in **Lua
 
 | Feature | Rust Edition (`warp-migration-engine`) | LuaJIT 2.1 + FFI Edition (This Repo) |
 | :--- | :--- | :--- |
-| **Focus & Architecture** | Dual-mode (23 `.rs` files, ~3,849 lines) | **Streamlined 100% QUIC / MASQUE Engine** (4 `.lua` core modules) |
+| **Focus & Architecture** | Dual-mode (23 `.rs` files, ~3,849 lines) | **Unified QUIC / MASQUE & WireGuard Engine** (4 `.lua` core modules) |
 | **Compile Time** | Cargo release build required | **0 seconds** (Instant execution + JIT machine code) |
 | **External Dependencies** | Tokio, WinDivert-rs, Clap, Serde, Socket2 | **Zero** (Standalone `luajit.exe` / `luajit`) |
 | **Hot-Path Memory** | Heap-managed `Vec<u8>` buffers | **Zero-Allocation** preallocated `ffi.new` buffers |
-| **Official WARP Integration** | Manual CLI setup required | **One-Time Auto-Config & Saved Profile** (`mode warp` / `MASQUE h3-only` / Relay Split-Tunnel WFP Exclude) |
-| **MASQUE Migration Logic** | Static count triggers | **Event-Driven BiDi `1-RTT`** (`30rx + 45tx >= 6.5s` + Aux Health-Check Guard) |
+| **Official WARP Integration** | Manual CLI setup required | **Auto-Config & Per-Engine Saved Profile** (`MASQUE` / `WireGuard`, Relay Split-Tunnel Exclude) |
+| **Migration Logic** | Static count triggers | **Official WARP `Connected`-Driven + AI Grace (`1.0s`–`5.0s`)**, Rekeys Direct |
 | **Runtime Intelligence** | Static logs | **Dual-Perspective AI Brain** (Welford + Discounted UCB1 + `evolved_policy.lua` + 200-pkt Ring Buffer + Unified Logs) |
 | **Protocol Compatibility** | 17 Camouflage Masks | **100% Identical Wire Format** (Interoperable with Rust relay/client) |
 
@@ -23,12 +23,15 @@ Zero-compilation, zero-allocation hot-path QUIC / MASQUE engine written in **Lua
 ## 🚀 Key Features
 
 ### 1. Native Official Cloudflare WARP Client Support (`warp-cli` Auto-Setup)
-Works directly alongside the **Official Cloudflare WARP Windows Client** in both **Full Tunnel (`mode warp`)** and **Local Proxy (`mode proxy`)**:
-- One-time setup wizard lets you save your **Relay Server (`IP:PORT` or `[IPv6]:PORT`)**, customize your **Cloudflare WARP Endpoint (`IP:PORT` or `[IPv6]:PORT`, default `162.159.198.2:8095`)**, and configure `warp-cli.exe` automatically:
+Works directly alongside the **Official Cloudflare WARP Windows Client** in both **Full Tunnel (`mode warp`)** and **Local Proxy (`mode proxy`)**, supporting both **QUIC / MASQUE** and **WireGuard**:
+- Saves your **Relay Server (`IP:PORT` or `[IPv6]:PORT`)** and independent per-engine **Cloudflare WARP Endpoints**:
+  - **QUIC / MASQUE** default: `[2606:4700:103::2]:8443`
+  - **WireGuard** default: `[2606:4700:d1::bc72:6085]:1070`
+- Automatically configures `warp-cli.exe` before every run:
   - Sets `mode warp` (Full Tunnel) or `mode proxy`
-  - Configures `MASQUE` + `h3-only` + target endpoint (`warp-cli tunnel endpoint set`)
-  - Disables strict connectivity probes (`debug connectivity-check disable`) and enables `debug high-timeouts enable`
-  - **Automatically excludes `<RELAY_IP>` from WARP Split Tunnel** (`warp-cli tunnel ip add`, supporting both IPv4 `/32` and IPv6 `/128`) so WARP's internal Windows WFP (`catch-all Deny`) firewall never blocks outbound handshake packets to your relay.
+  - Sets `warp-cli tunnel protocol set MASQUE` (`+ h3-only`) or `WireGuard`
+  - Applies target endpoint (`warp-cli tunnel endpoint set`) and custom **Tunnel MTU (`1280`–`1380`, default `1280`)** via `warp-cli tunnel mtu set` (automatically disabling PMTUD to prevent dual-tunnel fragmentation)
+  - **Automatically excludes `<RELAY_IP>` from WARP Split Tunnel** (`warp-cli tunnel ip add <IP>`, supporting both IPv4 `/32` and IPv6 `/128`) so WARP's internal Windows WFP firewall never blocks outbound handshake packets to your relay.
 - Saves everything in `config.json` — on all future runs it skips repetitive setup questions and asks **only** which Camouflage Protocol (`0..17`, or `r` to reconfigure) to use!
 - Optionally auto-runs `warp-cli connect` immediately after WinDivert opens so zero initial packets are missed.
 
@@ -56,11 +59,10 @@ Full named selection menu (`0..17`) using raw `uint8_t` FFI buffers and `bit.*` 
 | `16` | `rdp` | Microsoft RDP over UDP (MS-RDPEUDP) |
 | `17` | `discord` | Discord Voice & Media (Opus Audio) |
 
-### 3. Dual-Stack IPv4/IPv6 & Event-Driven `1-RTT` Migration (`client.lua`)
-- **Full Dual-Stack IPv4 & IPv6 Support (incl. Cross-Family Translation):** Supports IPv4 and IPv6 for both Relay Server and Cloudflare WARP endpoints (`2606:4700:100::/46` + custom endpoints), using `ws2_32` + `iphlpapi` (`GetBestInterfaceEx`) to resolve local interface indices and seamlessly bridge IPv4↔IPv6 when Relay and WARP use different address families.
-- **RFC 9000 Coalesced QUIC Dissection:** Parses Varint + Long Header frames (`Initial`, `Retry`, `Handshake`, `0-RTT`, `1-RTT`).
-- **BiDi Event-Driven Migration:** Confirms `2nd Server Handshake`, waits for bidirectional `1-RTT` proof (`>= 30` server `1-RTT` RX frames + `>= 45` client `1-RTT` TX frames + `>= 6.5s` settle time, or an `8.5s / 180-pkt` fallback cap) so WARP finishes HTTP/3 `CONNECT-IP`, `wintun` creation, and PMTU setup before switching to Direct Wire-Speed (`11.0s` initial Path-Validation grace).
-- **Auxiliary Session Protection (`AUX SESSION`) & Stall Fallback:** Prevents WARP periodic health-check `Initial` packets from triggering `Network: unstable` disconnects once locked, and falls back to Relay / rotates WARP ephemeral port on sustained blackholes or download throttling.
+### 3. Dual-Stack IPv4/IPv6 & `Connected`-Driven Migration (`client.lua`)
+- **Full Dual-Stack IPv4 & IPv6 Support (incl. Cross-Family Translation):** Supports IPv4 and IPv6 for both Relay Server and Cloudflare WARP endpoints (`2606:4700:100::/46`, `2606:4700:d0::/47`, and custom endpoints), using `ws2_32` + `iphlpapi` (`GetBestInterfaceEx`) to resolve local interface indices and seamlessly bridge IPv4↔IPv6 when Relay and WARP use different address families.
+- **Zero-Blocking `warp-cli --listen --json status` Watcher:** Monitors Official WARP's exact daemon state via Win32 pipes (`CreatePipe` + `PeekNamedPipe`) with zero hot-path blocking.
+- **AI-Adaptive Post-Connect Grace (`1.0s`–`5.0s`):** Routes the initial handshake via Relay until `warp-cli` reports `Connected`, waits an AI-tuned grace window (`1.0s` default for WireGuard, `3.5s` default for QUIC/MASQUE, persisted in `brain_state.json`), and switches to Direct Wire-Speed. All subsequent traffic—including re-handshakes and 120s WireGuard rekeys—stays Direct until `warp-cli` disconnects.
 
 ### 4. Ultra-Lightweight Linux Epoll Relay (`server.lua`)
 - Direct `ffi.C` bindings to Linux `socket`, `bind`, `recvfrom`, `sendto`, and `epoll` (`__attribute__((packed))`).
@@ -94,11 +96,26 @@ chmod +x deploy_server.sh
 ./deploy_server.sh 4678
 ```
 
-Or run directly with LuaJIT:
+Or run directly with LuaJIT (single port or multiple protocol-matched ports, e.g. `443 3478 4500`):
 
 ```bash
 luajit server.lua 4678
+# or multi-port on un-NATed IPv6 / direct VPS:
+luajit server.lua 443 3478 4500
 ```
+
+---
+
+## 🌐 BGP Routing & Same-Datacenter Multi-Location Architecture
+
+1. **BGP-Driven Datacenter Binding:** In standard Cloudflare services, BGP routes packets via the shortest path to the nearest PoP, and the exit IP reflects that datacenter's country.
+2. **Same-DC BGP Hunting & IPv6 Geofeed Multi-Location (for WARP):**
+   - Unlike traditional handshake migration (e.g., anchoring a session on a distant US PoP and forwarding traffic across oceans), Cloudflare's **German datacenter (FRA)** holds IP pools for multiple nearby countries simultaneously.
+   - **Approach A (BGP-Aligned Relays):** Relays or VPNs nominally located in other countries whose BGP path enters Cloudflare's **German PoP** anchor the WARP session directly in Germany while receiving the exit IP of the relay's country (e.g., Switzerland exit IP at German PoP latency).
+   - **Approach B (IPv6 Subnet + Geofeed):** A single German VPS with an IPv6 range can register different `/64` subnets in **Geofeed** under nearby countries (e.g., Switzerland, Netherlands, France). Its BGP path still enters Cloudflare Germany directly, while the source subnet selects a clean exit IP for that country on the same low-latency German PoP.
+3. **Why This Architecture Is Future-Proof & WireGuard-Compatible:**
+   - **QUIC / MASQUE** allows cross-datacenter session migration, whereas **Cloudflare WireGuard** locks each session to its initial datacenter and does not forward across PoPs.
+   - Because the initial handshake is already anchored on the **same datacenter** (e.g., Germany) that your direct path reaches via BGP, **both QUIC/MASQUE and WireGuard** work reliably—even if cross-datacenter migration is ever restricted.
 
 ---
 

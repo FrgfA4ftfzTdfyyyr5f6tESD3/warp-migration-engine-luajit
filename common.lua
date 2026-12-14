@@ -16,8 +16,10 @@ M.INBOUND_STRIP_LEN       = 8
 M.ADDR_TYPE_IPV4          = 0x04
 M.ADDR_TYPE_IPV6          = 0x06
 M.RELAY_SESSION_TTL_S     = 60
-M.WARP_DEFAULT_IP         = "162.159.198.2"
-M.WARP_DEFAULT_PORT       = 8095
+M.WARP_DEFAULT_IP         = "2606:4700:103::2"
+M.WARP_DEFAULT_PORT       = 8443
+M.WG_DEFAULT_IP           = "2606:4700:d1::bc72:6085"
+M.WG_DEFAULT_PORT         = 1070
 
 -- QUIC Packet Kinds
 M.QUIC_LONG_INITIAL   = 1
@@ -38,25 +40,40 @@ M.QUIC_KIND_NAMES = {
     [7] = "UDP Non-QUIC",
 }
 
+-- WireGuard Packet Kinds (Standard + Cloudflare WARP 24-bit clientid)
+M.WG_HANDSHAKE_INIT = 1
+M.WG_HANDSHAKE_RESP = 2
+M.WG_COOKIE_REPLY   = 3
+M.WG_TRANSPORT_DATA = 4
+M.WG_UNKNOWN        = 5
+
+M.WG_KIND_NAMES = {
+    [1] = "WG Handshake Init",
+    [2] = "WG Handshake Resp",
+    [3] = "WG Cookie Reply",
+    [4] = "WG Transport Data",
+    [5] = "UDP Non-WG",
+}
+
 -- 17 Layer-4 Camouflage Protocol Specs
 M.PROTOCOLS = {
-    [1]  = { id = 1,  key = "junk",    name = "Classic Random Junk (AmneziaWG)",          c_min = 4, c_max = 8, s_min = 100,  s_max = 950  },
-    [2]  = { id = 2,  key = "quic_v1", name = "QUIC v1 / HTTP/3 Short Header (0x43)",      c_min = 4, c_max = 8, s_min = 1200, s_max = 1250 },
-    [3]  = { id = 3,  key = "quic_v2", name = "QUIC v2 / RFC 9369 Initial Header (0xD0)", c_min = 4, c_max = 8, s_min = 1200, s_max = 1250 },
-    [4]  = { id = 4,  key = "webrtc",  name = "WebRTC / SRTP Audio Video Stream (RTP v2)", c_min = 4, c_max = 8, s_min = 64,   s_max = 220  },
-    [5]  = { id = 5,  key = "dtls",    name = "DTLS 1.2 Application Data Record",         c_min = 4, c_max = 8, s_min = 180,  s_max = 350  },
-    [6]  = { id = 6,  key = "dns",     name = "DNS Query (Standard RFC 1035)",             c_min = 4, c_max = 8, s_min = 42,   s_max = 68   },
-    [7]  = { id = 7,  key = "esp",     name = "IPsec NAT-T ESP (Enterprise Tunnel)",       c_min = 4, c_max = 8, s_min = 100,  s_max = 850  },
-    [8]  = { id = 8,  key = "utp",     name = "uTP BitTorrent (State Data Packet)",       c_min = 4, c_max = 8, s_min = 60,   s_max = 400  },
-    [9]  = { id = 9,  key = "raknet",  name = "RakNet Gaming (Minecraft Bedrock)",        c_min = 4, c_max = 8, s_min = 100,  s_max = 500  },
-    [10] = { id = 10, key = "stun",    name = "STUN / ICE Binding Request (RFC 5389)",     c_min = 4, c_max = 8, s_min = 48,   s_max = 120  },
-    [11] = { id = 11, key = "turn",    name = "TURN ChannelData (Relayed Media)",         c_min = 4, c_max = 8, s_min = 48,   s_max = 100  },
-    [12] = { id = 12, key = "steam",   name = "Steam / Valve Source Query (CS:GO)",       c_min = 4, c_max = 8, s_min = 40,   s_max = 120  },
-    [13] = { id = 13, key = "sdr",     name = "Steam Datagram Relay (CS2 SDR Transport)", c_min = 4, c_max = 8, s_min = 60,   s_max = 150  },
-    [14] = { id = 14, key = "riot",    name = "Riot Games (Valorant / LoL Media)",        c_min = 4, c_max = 8, s_min = 50,   s_max = 120  },
-    [15] = { id = 15, key = "zoom",    name = "Zoom Media Stream (RTP Video / Voice)",    c_min = 4, c_max = 8, s_min = 80,   s_max = 240  },
-    [16] = { id = 16, key = "rdp",     name = "Microsoft RDP over UDP (MS-RDPEUDP)",      c_min = 4, c_max = 8, s_min = 70,   s_max = 200  },
-    [17] = { id = 17, key = "discord", name = "Discord Voice & Media (Opus Audio)",       c_min = 4, c_max = 8, s_min = 60,   s_max = 160  },
+    [1]  = { id = 1,  key = "junk",    default_port = 2632,  name = "Classic Random Junk (AmneziaWG)",          c_min = 4, c_max = 8, s_min = 100,  s_max = 950  },
+    [2]  = { id = 2,  key = "quic_v1", default_port = 443,   name = "QUIC v1 / HTTP/3 Short Header (0x43)",      c_min = 4, c_max = 8, s_min = 1200, s_max = 1250 },
+    [3]  = { id = 3,  key = "quic_v2", default_port = 443,   name = "QUIC v2 / RFC 9369 Initial Header (0xD0)", c_min = 4, c_max = 8, s_min = 1200, s_max = 1250 },
+    [4]  = { id = 4,  key = "webrtc",  default_port = 3478,  name = "WebRTC / SRTP Audio Video Stream (RTP v2)", c_min = 4, c_max = 8, s_min = 64,   s_max = 220  },
+    [5]  = { id = 5,  key = "dtls",    default_port = 443,   name = "DTLS 1.2 Application Data Record",         c_min = 4, c_max = 8, s_min = 180,  s_max = 350  },
+    [6]  = { id = 6,  key = "dns",     default_port = 53,    name = "DNS Query (Standard RFC 1035)",             c_min = 4, c_max = 8, s_min = 42,   s_max = 68   },
+    [7]  = { id = 7,  key = "esp",     default_port = 4500,  name = "IPsec NAT-T ESP (Enterprise Tunnel)",       c_min = 4, c_max = 8, s_min = 100,  s_max = 850  },
+    [8]  = { id = 8,  key = "utp",     default_port = 6881,  name = "uTP BitTorrent (State Data Packet)",       c_min = 4, c_max = 8, s_min = 60,   s_max = 400  },
+    [9]  = { id = 9,  key = "raknet",  default_port = 19132, name = "RakNet Gaming (Minecraft Bedrock)",        c_min = 4, c_max = 8, s_min = 100,  s_max = 500  },
+    [10] = { id = 10, key = "stun",    default_port = 3478,  name = "STUN / ICE Binding Request (RFC 5389)",     c_min = 4, c_max = 8, s_min = 48,   s_max = 120  },
+    [11] = { id = 11, key = "turn",    default_port = 3478,  name = "TURN ChannelData (Relayed Media)",         c_min = 4, c_max = 8, s_min = 48,   s_max = 100  },
+    [12] = { id = 12, key = "steam",   default_port = 27015, name = "Steam / Valve Source Query (CS:GO)",       c_min = 4, c_max = 8, s_min = 40,   s_max = 120  },
+    [13] = { id = 13, key = "sdr",     default_port = 27015, name = "Steam Datagram Relay (CS2 SDR Transport)", c_min = 4, c_max = 8, s_min = 60,   s_max = 150  },
+    [14] = { id = 14, key = "riot",    default_port = 5200,  name = "Riot Games (Valorant / LoL Media)",        c_min = 4, c_max = 8, s_min = 50,   s_max = 120  },
+    [15] = { id = 15, key = "zoom",    default_port = 8801,  name = "Zoom Media Stream (RTP Video / Voice)",    c_min = 4, c_max = 8, s_min = 80,   s_max = 240  },
+    [16] = { id = 16, key = "rdp",     default_port = 3389,  name = "Microsoft RDP over UDP (MS-RDPEUDP)",      c_min = 4, c_max = 8, s_min = 70,   s_max = 200  },
+    [17] = { id = 17, key = "discord", default_port = 50000, name = "Discord Voice & Media (Opus Audio)",       c_min = 4, c_max = 8, s_min = 60,   s_max = 160  },
 }
 
 M.MASQUE_TIER1_PROTO_IDS = { 7, 10, 4, 5 }
@@ -216,8 +233,8 @@ function M.build_outbound_camo(proto_id, seq, hdr, off)
         hdr[off+4] = 0x21; hdr[off+5] = 0x12; hdr[off+6] = 0xA4; hdr[off+7] = 0x42
     elseif proto_id == 11 then
         hdr[off] = 0x40; hdr[off+1] = 0x00
-        put_be16(hdr, off + 2, seq)
-        hdr[off+4] = 0x11; hdr[off+5] = 0x22; hdr[off+6] = 0x33; hdr[off+7] = 0x44
+        hdr[off+2] = 0x04; hdr[off+3] = 0xB0
+        put_be32(hdr, off + 4, seq)
     elseif proto_id == 12 then
         hdr[off] = 0xFF; hdr[off+1] = 0xFF; hdr[off+2] = 0xFF; hdr[off+3] = 0xFF
         hdr[off+4] = 0x54; hdr[off+5] = 0x53; hdr[off+6] = 0x6F; hdr[off+7] = 0x75
@@ -247,22 +264,50 @@ end
 -- Build 8-byte inbound camouflage response header directly into `hdr` (uint8_t*) at `off`
 function M.build_inbound_camo(proto_id, seq, hdr, off)
     off = off or 0
-    if proto_id == 10 then
-        hdr[off] = 0x01; hdr[off+1] = 0x01; hdr[off+2] = 0x00; hdr[off+3] = 0x00
-        hdr[off+4] = 0x21; hdr[off+5] = 0x12; hdr[off+6] = 0xA4; hdr[off+7] = 0x42
+    if proto_id == 2 then
+        hdr[off] = 0x43; hdr[off+1] = 0xAA; hdr[off+2] = 0xBB; hdr[off+3] = 0xCC
+        put_be32(hdr, off + 4, seq)
+    elseif proto_id == 3 then
+        hdr[off] = 0xD0; hdr[off+1] = 0x6B; hdr[off+2] = 0x33; hdr[off+3] = 0x43
+        hdr[off+4] = 0xCF; hdr[off+5] = 0x08
+        put_be16(hdr, off + 6, seq)
+    elseif proto_id == 4 then
+        hdr[off] = 0x80; hdr[off+1] = 0x60
+        put_be16(hdr, off + 2, seq)
+        put_be32(hdr, off + 4, seq * 160)
+    elseif proto_id == 5 then
+        hdr[off] = 0x17; hdr[off+1] = 0xFE; hdr[off+2] = 0xFD
+        hdr[off+3] = 0x00; hdr[off+4] = 0x01; hdr[off+5] = 0x00
+        put_be16(hdr, off + 6, seq)
     elseif proto_id == 6 then
         put_be16(hdr, off, bxor(seq, 0xA5A5))
         hdr[off+2] = 0x81; hdr[off+3] = 0x80
         hdr[off+4] = 0x00; hdr[off+5] = 0x01
         hdr[off+6] = 0x00; hdr[off+7] = 0x01
-    elseif proto_id == 5 then
-        hdr[off] = 0x17; hdr[off+1] = 0xFE; hdr[off+2] = 0xFD
-        hdr[off+3] = 0x00; hdr[off+4] = 0x01; hdr[off+5] = 0x00
-        put_be16(hdr, off + 6, seq)
-    elseif proto_id == 4 or proto_id == 15 or proto_id == 17 then
-        hdr[off] = 0x80; hdr[off+1] = 0x60
+    elseif proto_id == 8 then
+        hdr[off] = 0x21; hdr[off+1] = 0x00; hdr[off+2] = 0x04; hdr[off+3] = 0xD2
+        put_be16(hdr, off + 4, seq)
+        put_be16(hdr, off + 6, seq > 0 and (seq - 1) or 0)
+    elseif proto_id == 10 then
+        hdr[off] = 0x01; hdr[off+1] = 0x01; hdr[off+2] = 0x00; hdr[off+3] = 0x00
+        hdr[off+4] = 0x21; hdr[off+5] = 0x12; hdr[off+6] = 0xA4; hdr[off+7] = 0x42
+    elseif proto_id == 11 then
+        hdr[off] = 0x40; hdr[off+1] = 0x00; hdr[off+2] = 0x04; hdr[off+3] = 0xB0
+        put_be32(hdr, off + 4, seq)
+    elseif proto_id == 13 then
+        hdr[off] = 0x01; hdr[off+1] = 0x00; hdr[off+2] = 0x01; hdr[off+3] = 0x00
+        put_be32(hdr, off + 4, seq)
+    elseif proto_id == 15 then
+        hdr[off] = 0x80; hdr[off+1] = 0x62
         put_be16(hdr, off + 2, seq)
-        put_be32(hdr, off + 4, seq * 160)
+        put_be32(hdr, off + 4, seq * 3000)
+    elseif proto_id == 16 then
+        hdr[off] = 0xD0; hdr[off+1] = 0x00; hdr[off+2] = 0x00; hdr[off+3] = 0x01
+        put_be32(hdr, off + 4, seq)
+    elseif proto_id == 17 then
+        hdr[off] = 0x80; hdr[off+1] = 0x78
+        put_be16(hdr, off + 2, seq)
+        put_be32(hdr, off + 4, seq * 960)
     else
         hdr[off] = 0x19; hdr[off+1] = 0x84; hdr[off+2] = 0x07; hdr[off+3] = 0x10
         put_be32(hdr, off + 4, seq)
@@ -491,9 +536,34 @@ function M.inspect_all_quic_packets(buf, offset, len, out_kinds, out_bytes)
     return count
 end
 
+-- Zero-allocation WireGuard / Cloudflare WARP packet inspector
+-- Supports both standard WG (0x01..0x04) and Cloudflare WARP masked WG (0xC1..0xC4)
+function M.inspect_wireguard_packet(buf, offset, len)
+    if len < 4 then return M.WG_UNKNOWN, 0 end
+    local raw_t = buf[offset]
+    local t = band(raw_t, 0x3F)
+    if raw_t == t or band(raw_t, 0xC0) == 0xC0 then
+        if t == 1 and len >= 148 then
+            return M.WG_HANDSHAKE_INIT, raw_t
+        elseif t == 2 and len >= 92 then
+            return M.WG_HANDSHAKE_RESP, raw_t
+        elseif t == 3 and len >= 64 then
+            return M.WG_COOKIE_REPLY, raw_t
+        elseif t == 4 and len >= 32 then
+            return M.WG_TRANSPORT_DATA, raw_t
+        end
+    end
+    return M.WG_UNKNOWN, raw_t
+end
+
+function M.extract_wg_clientid(buf, offset, len)
+    if len < 4 then return "000000" end
+    return string.format("%02x%02x%02x", buf[offset + 1], buf[offset + 2], buf[offset + 3])
+end
+
 -- Cloudflare WARP IPv4 & IPv6 ranges (AS13335):
 -- IPv4: 162.159.192.0 - 162.159.203.255 & 188.114.96.0 - 188.114.99.255
--- IPv6: 2606:4700:100::/46 (covers 2606:4700:100::/48 .. 2606:4700:103::/48)
+-- IPv6: 2606:4700:100::/46 and 2606:4700:d0::/47 (Cloudflare WARP / MASQUE / WG)
 function M.is_cloudflare_ip_v4(b0, b1, b2)
     if b0 == 162 and b1 == 159 and b2 >= 192 and b2 <= 203 then return true end
     if b0 == 188 and b1 == 114 and b2 >= 96  and b2 <= 99  then return true end
@@ -501,7 +571,11 @@ function M.is_cloudflare_ip_v4(b0, b1, b2)
 end
 
 function M.is_cloudflare_ip_v6(b)
-    return b[0] == 0x26 and b[1] == 0x06 and b[2] == 0x47 and b[3] == 0x00 and b[4] == 0x01 and b[5] <= 0x03
+    if b[0] == 0x26 and b[1] == 0x06 and b[2] == 0x47 and b[3] == 0x00 then
+        if b[4] == 0x01 and b[5] <= 0x03 then return true end
+        if b[4] == 0x00 and (b[5] == 0xd0 or b[5] == 0xd1) then return true end
+    end
+    return false
 end
 
 function M.bytes_equal(a, b, len)
@@ -521,6 +595,22 @@ local CF_PORTS = {
 
 function M.is_cloudflare_port(port)
     return CF_PORTS[port] == true
+end
+
+local WG_PORTS = {
+    [2408]=true, [500]=true, [1701]=true, [4500]=true, [443]=true,
+    [854]=true,  [859]=true, [864]=true,  [878]=true,  [880]=true,
+    [890]=true,  [891]=true, [894]=true,  [939]=true,  [942]=true,
+    [943]=true,  [945]=true, [946]=true,  [955]=true,  [968]=true,
+    [987]=true,  [988]=true, [990]=true,  [1002]=true, [1010]=true,
+    [1014]=true, [1018]=true,[1070]=true, [1074]=true, [1180]=true,
+    [1387]=true, [1843]=true,[2371]=true, [2506]=true, [3138]=true,
+    [3476]=true, [3581]=true,[3854]=true, [4177]=true, [4198]=true,
+    [4233]=true, [5279]=true,[5956]=true, [7103]=true,
+}
+
+function M.is_cloudflare_wg_port(port)
+    return WG_PORTS[port] == true or CF_PORTS[port] == true
 end
 
 -- IPv4 / UDP Checksum helpers (operating on uint8_t*)
