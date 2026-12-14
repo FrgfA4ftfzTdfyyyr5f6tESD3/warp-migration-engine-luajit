@@ -117,6 +117,9 @@ luajit server.lua 443 3478 4500
 3. **Why This Architecture Is Future-Proof & WireGuard-Compatible:**
    - **QUIC / MASQUE** allows cross-datacenter session migration, whereas **Cloudflare WireGuard** locks each session to its initial datacenter and does not forward across PoPs.
    - Because the initial handshake is already anchored on the **same datacenter** (e.g., Germany) that your direct path reaches via BGP, **both QUIC/MASQUE and WireGuard** work reliably—even if cross-datacenter migration is ever restricted.
+4. **Endpoint Selection vs. BGP Path:**
+   - Choosing different Cloudflare WARP endpoints (IPv4 or IPv6) can influence which PoP your direct path lands on (for instance, certain IPv4 endpoints may route from an ISP to a neighboring PoP instead of Germany, while IPv6 or BGP-aligned IPv4 endpoints reach Germany).
+   - Ultimately, the **BGP routing path** between the client/relay and Cloudflare is the primary factor: for WireGuard, ensure the chosen endpoint's direct BGP path and the relay's BGP path converge on the **same datacenter** (both IPv4↔IPv6 and same-family work once they share the same PoP).
 
 ---
 
